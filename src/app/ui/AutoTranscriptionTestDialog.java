@@ -29,6 +29,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
     private final Frame parentFrame;
     private final File videoFile;
+    private final int timelineBandCount;
     /** Callback: (segments, targetBand) → inject into timeline. */
     private final BiConsumer<List<SpeechWorkflowService.TranscriptionSegment>, Integer> onInjectCallback;
     private final SpeechWorkflowService service = new SpeechWorkflowService();
@@ -58,7 +59,9 @@ public class AutoTranscriptionTestDialog extends JDialog {
     private JButton btnSwapSpeakers;
     private JButton btnRenameRoles;
     private JButton btnAddSpeaker;
+    private JComboBox<String> comboGlobalVersion;
     private JComboBox<String> speakerComboEditor;
+    private JComboBox<String> versionComboEditor;
     private final Map<Integer, String> customSpeakerNames = new HashMap<>();
     private boolean isUpdatingTable = false;
     private JTable tableResults;
@@ -101,12 +104,13 @@ public class AutoTranscriptionTestDialog extends JDialog {
         this.parentFrame = parent;
         this.videoFile = videoFile;
         this.onInjectCallback = onInject;
+        this.timelineBandCount = Math.max(1, bandCount);
 
         initComponents(activeBand, bandCount);
         layoutComponents();
         setupListeners();
 
-        setSize(800, 710);
+        setSize(960, 730);
         setLocationRelativeTo(parent);
         setResizable(true);
 
@@ -184,8 +188,25 @@ public class AutoTranscriptionTestDialog extends JDialog {
         checkMultiBandPerSpeaker.setFont(new Font("Segoe UI", Font.PLAIN, 12));
 
         comboLanguage = new JComboBox<>(new String[]{
-                "Français (fr)", "Anglais (en)", "Espagnol (es)",
-                "Allemand (de)", "Italien (it)", "Auto-détection (auto)"
+                "Français (fr)",
+                "Anglais → Français (en)",
+                "Français + Anglais (fr+en)"
+        });
+        comboLanguage.setToolTipText("Langue des voix dans la vidéo (les répliques anglaises sont automatiquement traduites et calées en français)");
+        String savedLang = app.utils.FileUtils.loadTranscriptionLanguage();
+        if ("en".equalsIgnoreCase(savedLang)) {
+            comboLanguage.setSelectedIndex(1);
+        } else if ("fr+en".equalsIgnoreCase(savedLang)) {
+            comboLanguage.setSelectedIndex(2);
+        } else {
+            comboLanguage.setSelectedIndex(0);
+        }
+        comboLanguage.addActionListener(e -> {
+            Object sel = comboLanguage.getSelectedItem();
+            if (sel != null) {
+                String code = sel.toString().replaceAll(".*\\((.+)\\)", "$1");
+                app.utils.FileUtils.saveTranscriptionLanguage(code);
+            }
         });
 
         int totalCores = Runtime.getRuntime().availableProcessors();
@@ -257,11 +278,22 @@ public class AutoTranscriptionTestDialog extends JDialog {
         btnAddSpeaker.setToolTipText("Créer un nouveau rôle personnage pour lui assigner des répliques");
         btnAddSpeaker.setEnabled(false);
 
+        comboGlobalVersion = new JComboBox<>(new String[]{
+                "Version : Synchro (V3)",
+                "Version : Doublage (V2)",
+                "Version : Fidèle (V1)",
+                "Version : Courte (V4)"
+        });
+        comboGlobalVersion.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        comboGlobalVersion.setToolTipText("Choisir globalement la version d'adaptation doublage (Fidèle, Adaptée Doublage, Synchronisation, Courte)");
+        comboGlobalVersion.addActionListener(e -> applyGlobalVersionSelection());
+
         JPanel scanHeaderPanel = new JPanel(new BorderLayout(5, 5));
         scanHeaderPanel.setBorder(BorderFactory.createEmptyBorder(2, 4, 6, 4));
         scanHeaderPanel.add(labelScanSummary, BorderLayout.CENTER);
 
         JPanel speakerTools = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        speakerTools.add(comboGlobalVersion);
         speakerTools.add(btnSwapSpeakers);
         speakerTools.add(btnRenameRoles);
         speakerTools.add(btnAddSpeaker);
@@ -269,41 +301,56 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
         resultsPanel.add(scanHeaderPanel, BorderLayout.NORTH);
 
-        tableModel = new DefaultTableModel(new String[]{"#", "Locuteur", "Bande", "Début", "Fin", "Durée", "Texte"}, 0) {
+        tableModel = new DefaultTableModel(new String[]{"#", "Locuteur", "Bande", "Début", "Fin", "Durée / Syll.", "Version", "Texte"}, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
-                return column == 1; // La colonne Locuteur est modifiable manuellement !
+                return column == 1 || column == 6 || column == 7; // Locuteur, Version d'adaptation et Texte sont modifiables !
             }
         };
         tableResults = new JTable(tableModel);
-        tableResults.getColumnModel().getColumn(0).setPreferredWidth(30);
-        tableResults.getColumnModel().getColumn(1).setPreferredWidth(125);
-        tableResults.getColumnModel().getColumn(2).setPreferredWidth(65);
-        tableResults.getColumnModel().getColumn(3).setPreferredWidth(85);
-        tableResults.getColumnModel().getColumn(4).setPreferredWidth(85);
-        tableResults.getColumnModel().getColumn(5).setPreferredWidth(55);
-        tableResults.getColumnModel().getColumn(6).setPreferredWidth(320);
+        tableResults.getColumnModel().getColumn(0).setPreferredWidth(28);
+        tableResults.getColumnModel().getColumn(1).setPreferredWidth(135);
+        tableResults.getColumnModel().getColumn(2).setPreferredWidth(60);
+        tableResults.getColumnModel().getColumn(3).setPreferredWidth(80);
+        tableResults.getColumnModel().getColumn(4).setPreferredWidth(80);
+        tableResults.getColumnModel().getColumn(5).setPreferredWidth(85);
+        tableResults.getColumnModel().getColumn(6).setPreferredWidth(105);
+        tableResults.getColumnModel().getColumn(7).setPreferredWidth(310);
         tableResults.setDefaultRenderer(Object.class, new AlternateRowRenderer());
 
         speakerComboEditor = new JComboBox<>();
         tableResults.getColumnModel().getColumn(1).setCellEditor(new DefaultCellEditor(speakerComboEditor));
 
+        versionComboEditor = new JComboBox<>(new String[]{
+                "V3 - Synchro",
+                "V2 - Doublage",
+                "V1 - Fidèle",
+                "V4 - Courte"
+        });
+        tableResults.getColumnModel().getColumn(6).setCellEditor(new DefaultCellEditor(versionComboEditor));
+
         tableModel.addTableModelListener(e -> {
-            if (e.getType() == TableModelEvent.UPDATE && e.getColumn() == 1) {
-                int row = e.getFirstRow();
-                List<SpeechWorkflowService.TranscriptionSegment> segs =
-                        (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
-                if (row >= 0 && segs != null && row < segs.size()) {
-                    Object val = tableModel.getValueAt(row, 1);
-                    if (val != null) {
+            if (isUpdatingTable || e.getType() != TableModelEvent.UPDATE) return;
+            int row = e.getFirstRow();
+            int col = e.getColumn();
+            List<SpeechWorkflowService.TranscriptionSegment> segs =
+                    (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
+            if (row >= 0 && segs != null && row < segs.size()) {
+                Object val = tableModel.getValueAt(row, col);
+                if (val != null) {
+                    if (col == 1) {
                         handleSpeakerCellEdited(row, val.toString());
+                    } else if (col == 6) {
+                        handleVersionCellEdited(row, val.toString());
+                    } else if (col == 7) {
+                        handleTextCellEdited(row, val.toString());
                     }
                 }
             }
         });
 
         JScrollPane scrollPane = new JScrollPane(tableResults);
-        scrollPane.setPreferredSize(new Dimension(720, 200));
+        scrollPane.setPreferredSize(new Dimension(880, 220));
         resultsPanel.add(scrollPane, BorderLayout.CENTER);
         resultsPanel.setVisible(false);
 
@@ -451,6 +498,13 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
         btnCancel.addActionListener(e -> cancelAnalysis());
 
+        checkMultiBandPerSpeaker.addActionListener(e -> {
+            if (currentSegments != null && !currentSegments.isEmpty()) populateTable(currentSegments);
+        });
+        comboBandTarget.addActionListener(e -> {
+            if (currentSegments != null && !currentSegments.isEmpty()) populateTable(currentSegments);
+        });
+
         btnStart.addActionListener(e -> startAnalysis());
 
         btnSwapSpeakers.addActionListener(e -> swapSpeakers());
@@ -481,12 +535,9 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
                 List<SpeechWorkflowService.TranscriptionSegment> finalSegments = new ArrayList<>();
                 for (SpeechWorkflowService.TranscriptionSegment s : toInject) {
-                    SpeechWorkflowService.TranscriptionSegment copy = s.copy();
-                    if (!multiBand) {
-                        copy.speaker = "SPEAKER_00";
-                    }
-                    finalSegments.add(copy);
+                    finalSegments.add(s.copy());
                 }
+                assignDynamicBands(finalSegments, targetBand, timelineBandCount, multiBand);
 
                 // Libérer immédiatement le modal Swing pour débloquer la fenêtre principale
                 dispose();
@@ -564,6 +615,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
         String langDisplay = comboLanguage.getSelectedItem().toString();
         String language = langDisplay.replaceAll(".*\\((.+)\\)", "$1");
+        app.utils.FileUtils.saveTranscriptionLanguage(language);
 
         String model = "medium";
         int threads = (sliderCpuCores != null) ? sliderCpuCores.getValue() : Runtime.getRuntime().availableProcessors();
@@ -591,7 +643,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
                 liveSegments.add(segment);
                 SwingUtilities.invokeLater(() -> {
                     btnInject.setEnabled(true);
-                    String durationStr = String.format("%.2f", segment.getDuration());
+                    String durationStr = String.format("%.2fs (%d syl)", segment.getDuration(), segment.getSyllables());
                     int baseBand = comboBandTarget.getSelectedIndex();
                     boolean multiBand = checkMultiBandPerSpeaker.isSelected();
                     int targetBand = multiBand ? (baseBand + segment.getSpeakerIndex()) : baseBand;
@@ -599,11 +651,12 @@ public class AutoTranscriptionTestDialog extends JDialog {
                     try {
                         tableModel.addRow(new Object[]{
                                 segment.getId(),
-                                segment.getSpeakerDisplayName(),
+                                formatSpeakerCellDisplay(segment),
                                 "Bande " + (targetBand + 1),
                                 formatTimecode(segment.getStartSeconds()),
                                 formatTimecode(segment.getEndSeconds()),
                                 durationStr,
+                                formatVersionLabel(segment.selectedVersion),
                                 segment.getText()
                         });
                     } finally {
@@ -646,12 +699,9 @@ public class AutoTranscriptionTestDialog extends JDialog {
                             source = extractSegmentsFromTable();
                         }
                         for (SpeechWorkflowService.TranscriptionSegment s : source) {
-                            SpeechWorkflowService.TranscriptionSegment copy = s.copy();
-                            if (!multiBand) {
-                                copy.speaker = "SPEAKER_00";
-                            }
-                            finalSegments.add(copy);
+                            finalSegments.add(s.copy());
                         }
+                        assignDynamicBands(finalSegments, targetBand, timelineBandCount, multiBand);
                         dispose();
                         SwingUtilities.invokeLater(() -> {
                             try {
@@ -662,11 +712,12 @@ public class AutoTranscriptionTestDialog extends JDialog {
                         });
                     } else {
                         JOptionPane.showMessageDialog(AutoTranscriptionTestDialog.this,
-                                count + " répliques analysées !\n\n" +
-                                "- Vous pouvez modifier le locuteur de chaque réplique directement dans le tableau ci-dessous,\n" +
-                                "  inverser les rôles ou les renommer avant injection.\n\n" +
+                                count + " répliques analysées et adaptées pour le doublage !\n\n" +
+                                "- Choisissez la version d'adaptation (Synchro, Doublage, Fidèle, Courte) globalement ou par réplique,\n" +
+                                "- Modifiez directement le texte ou le personnage dans le tableau (vos préférences sont mémorisées),\n" +
+                                "- Survolez une ligne pour comparer les 4 versions, l'émotion et le score qualité.\n\n" +
                                 "Cliquez sur 'Injecter dans la bande rythmo' pour valider.",
-                                "Scan terminé - Révision disponible", JOptionPane.INFORMATION_MESSAGE);
+                                "Scan terminé - Révision & Adaptation disponibles", JOptionPane.INFORMATION_MESSAGE);
                     }
                 });
             }
@@ -718,18 +769,21 @@ public class AutoTranscriptionTestDialog extends JDialog {
         }
 
         Map<Integer, Integer> countPerSpeaker = new TreeMap<>();
+        double avgScore = 0.0;
         for (SpeechWorkflowService.TranscriptionSegment s : segs) {
             countPerSpeaker.put(s.getSpeakerIndex(), countPerSpeaker.getOrDefault(s.getSpeakerIndex(), 0) + 1);
+            avgScore += s.getQualityScore();
         }
+        avgScore = segs.isEmpty() ? 0.0 : (avgScore / segs.size());
 
         StringBuilder sb = new StringBuilder("Scan : ");
-        sb.append(segs.size()).append(" replique(s) - ");
-        sb.append(countPerSpeaker.size()).append(" personnage(s) : ");
+        sb.append(segs.size()).append(" réplique(s) - ");
+        sb.append(countPerSpeaker.size()).append(" personnage(s) [QC moy. ").append(String.format("%.0f%%", avgScore)).append("] : ");
         boolean first = true;
         for (Map.Entry<Integer, Integer> entry : countPerSpeaker.entrySet()) {
             if (!first) sb.append(", ");
             int idx = entry.getKey();
-            String name = customSpeakerNames.getOrDefault(idx, "Locuteur " + (idx + 1));
+            String name = customSpeakerNames.getOrDefault(idx, "Personnage " + (idx + 1));
             sb.append(name).append(" (").append(entry.getValue()).append(")");
             first = false;
         }
@@ -763,9 +817,9 @@ public class AutoTranscriptionTestDialog extends JDialog {
             for (int idx : allIndices) {
                 String custom = customSpeakerNames.get(idx);
                 if (custom != null && !custom.isBlank()) {
-                    speakerComboEditor.addItem(custom + " (Locuteur " + (idx + 1) + ")");
+                    speakerComboEditor.addItem(custom + " (Personnage " + (idx + 1) + ")");
                 } else {
-                    speakerComboEditor.addItem("Locuteur " + (idx + 1));
+                    speakerComboEditor.addItem("Personnage " + (idx + 1));
                 }
             }
 
@@ -793,7 +847,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
         SpeechWorkflowService.TranscriptionSegment seg = segs.get(row);
         int targetIdx = -1;
 
-        Matcher m = Pattern.compile("Locuteur\\s*(\\d+)").matcher(selectedValue);
+        Matcher m = Pattern.compile("(?:Personnage|Locuteur)\\s*(\\d+)").matcher(selectedValue);
         if (m.find()) {
             try {
                 targetIdx = Integer.parseInt(m.group(1)) - 1;
@@ -826,6 +880,92 @@ public class AutoTranscriptionTestDialog extends JDialog {
         }
     }
 
+    private void handleVersionCellEdited(int row, String selectedVersionLabel) {
+        if (isUpdatingTable || selectedVersionLabel == null) return;
+        List<SpeechWorkflowService.TranscriptionSegment> segs =
+                (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
+        if (segs == null || row < 0 || row >= segs.size()) return;
+
+        SpeechWorkflowService.TranscriptionSegment seg = segs.get(row);
+        String prevText = seg.getText();
+        seg.selectAdaptationVersion(selectedVersionLabel);
+        SpeechWorkflowService.recordUserAdaptationPreference(
+                seg.getSourceText(), prevText, seg.getText(), seg.selectedVersion
+        );
+
+        isUpdatingTable = true;
+        try {
+            tableModel.setValueAt(String.format("%.2fs (%d syl)", seg.getDuration(), seg.getSyllables()), row, 5);
+            tableModel.setValueAt(formatVersionLabel(seg.selectedVersion), row, 6);
+            tableModel.setValueAt(seg.getText(), row, 7);
+        } finally {
+            isUpdatingTable = false;
+        }
+    }
+
+    private void handleTextCellEdited(int row, String newText) {
+        if (isUpdatingTable || newText == null || newText.isBlank()) return;
+        List<SpeechWorkflowService.TranscriptionSegment> segs =
+                (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
+        if (segs == null || row < 0 || row >= segs.size()) return;
+
+        SpeechWorkflowService.TranscriptionSegment seg = segs.get(row);
+        String prevText = seg.getText();
+        seg.text = newText.trim();
+        seg.syllables = SpeechWorkflowService.estimateFrenchSyllables(seg.text);
+        seg.retimeWordsForUpdatedText();
+
+        SpeechWorkflowService.recordUserAdaptationPreference(
+                seg.getSourceText(), prevText, seg.text, seg.selectedVersion
+        );
+
+        isUpdatingTable = true;
+        try {
+            tableModel.setValueAt(String.format("%.2fs (%d syl)", seg.getDuration(), seg.getSyllables()), row, 5);
+        } finally {
+            isUpdatingTable = false;
+        }
+    }
+
+    private void applyGlobalVersionSelection() {
+        if (isUpdatingTable || comboGlobalVersion == null) return;
+        Object sel = comboGlobalVersion.getSelectedItem();
+        if (sel == null) return;
+        String verKey = SpeechWorkflowService.normalizeVersionKey(sel.toString());
+        List<SpeechWorkflowService.TranscriptionSegment> segs =
+                (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
+        if (segs == null || segs.isEmpty()) return;
+
+        for (SpeechWorkflowService.TranscriptionSegment seg : segs) {
+            seg.selectAdaptationVersion(verKey);
+        }
+        populateTable(segs);
+    }
+
+    private static String formatVersionLabel(String versionKey) {
+        String norm = SpeechWorkflowService.normalizeVersionKey(versionKey);
+        switch (norm) {
+            case "fidele":
+                return "V1 - Fidèle";
+            case "doublage":
+                return "V2 - Doublage";
+            case "courte":
+                return "V4 - Courte";
+            default:
+                return "V3 - Synchro";
+        }
+    }
+
+    private String formatSpeakerCellDisplay(SpeechWorkflowService.TranscriptionSegment seg) {
+        int spkIdx = seg.getSpeakerIndex();
+        String custom = customSpeakerNames.get(spkIdx);
+        int confPct = (int) Math.round(Math.max(0.0, Math.min(1.0, seg.getSpeakerConfidence())) * 100.0);
+        if (custom != null && !custom.isBlank()) {
+            return custom + " (Personnage " + (spkIdx + 1) + ")";
+        }
+        return seg.getSpeakerDisplayName() + (confPct > 0 ? " [" + confPct + "%]" : "");
+    }
+
     private void swapSpeakers() {
         List<SpeechWorkflowService.TranscriptionSegment> segs =
                 (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
@@ -851,7 +991,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
         refreshSpeakerNamesAndTable();
         JOptionPane.showMessageDialog(this,
-                "Les répliques du Locuteur 1 et du Locuteur 2 ont été inversées avec succès !",
+                "Les répliques du Personnage 1 et du Personnage 2 ont été inversées avec succès !",
                 "Inversion effectuée", JOptionPane.INFORMATION_MESSAGE);
     }
 
@@ -871,8 +1011,8 @@ public class AutoTranscriptionTestDialog extends JDialog {
 
         Map<Integer, JTextField> fields = new HashMap<>();
         for (int idx : activeSpeakers) {
-            String currentName = customSpeakerNames.getOrDefault(idx, "Locuteur " + (idx + 1));
-            panel.add(new JLabel("Locuteur " + (idx + 1) + " :"));
+            String currentName = customSpeakerNames.getOrDefault(idx, "Personnage " + (idx + 1));
+            panel.add(new JLabel("Personnage " + (idx + 1) + " :"));
             JTextField tf = new JTextField(currentName, 15);
             fields.put(idx, tf);
             panel.add(tf);
@@ -901,7 +1041,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
             customSpeakerNames.put(nextIdx, name.trim());
             refreshSpeakerNamesAndTable();
             JOptionPane.showMessageDialog(this,
-                    "Personnage '" + name.trim() + "' ajouté (assigné au Locuteur " + (nextIdx + 1) + ").\n" +
+                    "Personnage '" + name.trim() + "' ajouté (assigné au Personnage " + (nextIdx + 1) + ").\n" +
                     "Vous pouvez maintenant l'attribuer aux répliques dans la colonne 'Locuteur'.",
                     "Personnage ajouté", JOptionPane.INFORMATION_MESSAGE);
         }
@@ -922,6 +1062,73 @@ public class AutoTranscriptionTestDialog extends JDialog {
         return max + 1;
     }
 
+    /**
+     * Alloue dynamiquement les bandes de destination pour éviter tout chevauchement
+     * entre personnages parlant en même temps, tout en préservant leurs rôles et couleurs.
+     */
+    public static void assignDynamicBands(List<SpeechWorkflowService.TranscriptionSegment> segments,
+                                          int baseTargetBand, int currentBandCount, boolean multiBandPerSpeaker) {
+        if (segments == null || segments.isEmpty()) return;
+        if (multiBandPerSpeaker) {
+            for (SpeechWorkflowService.TranscriptionSegment s : segments) {
+                if (s != null) {
+                    s.assignedBand = baseTargetBand + s.getSpeakerIndex();
+                }
+            }
+            return;
+        }
+
+        // Mode partagé intelligent :
+        // 1. Tous les locuteurs conservent leur nom et couleur de personnage.
+        // 2. Chaque locuteur reste sur sa bande préférée tant qu'elle est libre.
+        // 3. En cas de dialogue ou parole simultanée, le locuteur utilise une autre bande disponible.
+        // 4. Si toutes les bandes sont occupées en même temps, une bande supplémentaire est allouée.
+        List<SpeechWorkflowService.TranscriptionSegment> sorted = new ArrayList<>(segments);
+        sorted.sort(Comparator.comparingDouble(SpeechWorkflowService.TranscriptionSegment::getStartSeconds));
+
+        Map<Integer, Integer> speakerPreferredBand = new HashMap<>();
+        Map<Integer, Double> bandLastEndTime = new HashMap<>();
+        int maxBand = Math.max(baseTargetBand, currentBandCount - 1);
+
+        for (SpeechWorkflowService.TranscriptionSegment seg : sorted) {
+            if (seg == null) continue;
+            int spk = seg.getSpeakerIndex();
+            double s = seg.getStartSeconds();
+            double e = seg.getEndSeconds();
+
+            Integer pref = speakerPreferredBand.get(spk);
+            int chosenBand = -1;
+
+            if (pref != null && pref >= baseTargetBand) {
+                double lastEnd = bandLastEndTime.getOrDefault(pref, 0.0);
+                if (s >= lastEnd - 0.02) {
+                    chosenBand = pref;
+                }
+            }
+
+            if (chosenBand < 0) {
+                for (int b = baseTargetBand; b <= maxBand; b++) {
+                    double lastEnd = bandLastEndTime.getOrDefault(b, 0.0);
+                    if (s >= lastEnd - 0.02) {
+                        chosenBand = b;
+                        break;
+                    }
+                }
+            }
+
+            if (chosenBand < 0) {
+                maxBand++;
+                chosenBand = maxBand;
+            }
+
+            seg.assignedBand = chosenBand;
+            bandLastEndTime.put(chosenBand, Math.max(e, bandLastEndTime.getOrDefault(chosenBand, 0.0)));
+            if (speakerPreferredBand.get(spk) == null) {
+                speakerPreferredBand.put(spk, chosenBand);
+            }
+        }
+    }
+
     private void populateTable(List<SpeechWorkflowService.TranscriptionSegment> segments) {
         isUpdatingTable = true;
         try {
@@ -929,25 +1136,22 @@ public class AutoTranscriptionTestDialog extends JDialog {
             if (segments == null) return;
             int baseBand = comboBandTarget.getSelectedIndex();
             boolean multiBand = checkMultiBandPerSpeaker.isSelected();
+            assignDynamicBands(segments, baseBand, timelineBandCount, multiBand);
             for (SpeechWorkflowService.TranscriptionSegment seg : segments) {
                 if (seg == null || !SpeechWorkflowService.hasAlphanumeric(seg.getText())
                         || SpeechWorkflowService.isPromptLeakOrHallucination(seg.getText())) {
                     continue;
                 }
-                String durationStr = String.format("%.2f", seg.getDuration());
-                int targetBand = multiBand ? (baseBand + seg.getSpeakerIndex()) : baseBand;
-                String speakerDisp = seg.getSpeakerDisplayName();
-                String custom = customSpeakerNames.get(seg.getSpeakerIndex());
-                if (custom != null && !custom.isBlank()) {
-                    speakerDisp = custom + " (Locuteur " + (seg.getSpeakerIndex() + 1) + ")";
-                }
+                String durationStr = String.format("%.2fs (%d syl)", seg.getDuration(), seg.getSyllables());
+                int targetBand = (seg.assignedBand >= 0) ? seg.assignedBand : (multiBand ? (baseBand + seg.getSpeakerIndex()) : baseBand);
                 tableModel.addRow(new Object[]{
                         seg.getId(),
-                        speakerDisp,
+                        formatSpeakerCellDisplay(seg),
                         "Bande " + (targetBand + 1),
                         formatTimecode(seg.getStartSeconds()),
                         formatTimecode(seg.getEndSeconds()),
                         durationStr,
+                        formatVersionLabel(seg.selectedVersion),
                         seg.getText()
                 });
             }
@@ -968,7 +1172,8 @@ public class AutoTranscriptionTestDialog extends JDialog {
                 String spkCol = String.valueOf(tableModel.getValueAt(r, 1));
                 String startStr = String.valueOf(tableModel.getValueAt(r, 3));
                 String endStr = String.valueOf(tableModel.getValueAt(r, 4));
-                String txt = String.valueOf(tableModel.getValueAt(r, 6));
+                int txtColIdx = tableModel.getColumnCount() >= 8 ? 7 : 6;
+                String txt = String.valueOf(tableModel.getValueAt(r, txtColIdx));
 
                 double sStart = parseTimecode(startStr);
                 double sEnd = parseTimecode(endStr);
@@ -977,7 +1182,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
                 SpeechWorkflowService.TranscriptionSegment seg =
                         new SpeechWorkflowService.TranscriptionSegment(id, "SPEAKER_00", sStart, sEnd, txt);
 
-                Matcher m = Pattern.compile("Locuteur\\s*(\\d+)").matcher(spkCol);
+                Matcher m = Pattern.compile("(?:Personnage|Locuteur)\\s*(\\d+)").matcher(spkCol);
                 if (m.find()) {
                     int spkIdx = Math.max(0, Integer.parseInt(m.group(1)) - 1);
                     seg.speaker = String.format("SPEAKER_%02d", spkIdx);
@@ -985,7 +1190,7 @@ public class AutoTranscriptionTestDialog extends JDialog {
                         seg.customRoleName = customSpeakerNames.get(spkIdx);
                     }
                 } else if (!spkCol.isBlank()) {
-                    seg.customRoleName = spkCol.trim();
+                    seg.customRoleName = spkCol.replaceAll("\\s*\\[\\d+%\\]$", "").trim();
                 }
 
                 list.add(seg);
@@ -1030,8 +1235,8 @@ public class AutoTranscriptionTestDialog extends JDialog {
         return String.format("%02d:%02d:%02d.%03d", h, m, s, ms);
     }
 
-    /** Simple alternating row renderer for readability. */
-    private static class AlternateRowRenderer extends DefaultTableCellRenderer {
+    /** Alternating row renderer with rich dubbing & QC tooltip. */
+    private class AlternateRowRenderer extends DefaultTableCellRenderer {
         @Override
         public Component getTableCellRendererComponent(JTable table, Object value,
                                                        boolean isSelected, boolean hasFocus,
@@ -1040,6 +1245,27 @@ public class AutoTranscriptionTestDialog extends JDialog {
             if (!isSelected) {
                 c.setBackground(row % 2 == 0 ? new Color(0xF7, 0xF7, 0xF7) : Color.WHITE);
                 c.setForeground(Color.BLACK);
+            }
+            if (c instanceof JComponent) {
+                List<SpeechWorkflowService.TranscriptionSegment> segs =
+                        (currentSegments != null && !currentSegments.isEmpty()) ? currentSegments : liveSegments;
+                if (segs != null && row >= 0 && row < segs.size()) {
+                    SpeechWorkflowService.TranscriptionSegment seg = segs.get(row);
+                    StringBuilder tip = new StringBuilder("<html><b>Réplique #").append(seg.getId()).append("</b>");
+                    tip.append(" — ").append(seg.getSpeakerDisplayName())
+                       .append(String.format(" (Confiance : %.0f%%)", seg.getSpeakerConfidence() * 100.0));
+                    tip.append(" — Émotion : <b>").append(seg.getEmotion()).append("</b>");
+                    tip.append(" — Score QC : <b>").append(String.format("%.0f/100", seg.getQualityScore())).append("</b><br>");
+                    if (seg.getSourceText() != null && !seg.getSourceText().isBlank()) {
+                        tip.append("<i>VO : ").append(seg.getSourceText()).append("</i><br>");
+                    }
+                    tip.append("• <b>V1 Fidèle :</b> ").append(seg.getAdaptationForVersion("fidele")).append("<br>");
+                    tip.append("• <b>V2 Doublage :</b> ").append(seg.getAdaptationForVersion("doublage")).append("<br>");
+                    tip.append("• <b>V3 Synchro :</b> ").append(seg.getAdaptationForVersion("synchro")).append("<br>");
+                    tip.append("• <b>V4 Courte :</b> ").append(seg.getAdaptationForVersion("courte"));
+                    tip.append("</html>");
+                    ((JComponent) c).setToolTipText(tip.toString());
+                }
             }
             return c;
         }

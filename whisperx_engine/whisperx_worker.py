@@ -20,6 +20,7 @@ Fonctionne 100% hors-ligne une fois les modèles téléchargés dans whisper/cac
 """
 
 import argparse
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 import re
@@ -30,6 +31,44 @@ import uuid
 import warnings
 from datetime import datetime, timezone
 import numpy as np
+
+# Outils linguistiques (mode bilingue FR/EN, VAD, traduction EN->FR) : même dossier que ce script
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import omeryth_lang as ol
+import omeryth_adaptation as oa
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Constantes configurables (Grille 0.1s, garde-fous syllabiques & séparateurs)
+# ─────────────────────────────────────────────────────────────────────────────
+
+GRID_STEP_SEC = 0.1
+MAX_SYLLABLE_DUR_SEC = 0.18
+WORD_BASE_SLACK_SEC = 0.25
+MIN_WORD_MAX_DUR_SEC = 0.35
+PHRASE_MAX_SYL_FACTOR_SEC = 0.30
+PHRASE_MAX_BASE_SLACK_SEC = 0.60
+MIN_PHRASE_GAP_SEC = 0.1
+MIN_PHRASE_DUR_SEC = 0.2
+INNER_PAUSE_MIN_SEC = 0.10
+INNER_PUNCT_PAUSE_MIN_SEC = 0.06
+INNER_MIN_INTERVAL_SEC = 0.20
+INNER_DENSITY_WINDOW_SEC = 0.35
+RECOVER_MIN_LEN_SEC = 0.20
+
+
+def snap_tenth(t: float) -> float:
+    """Arrondi half-up strict au dixième de seconde (0.1 s), float-safe (0.15 -> 0.2, 0.14 -> 0.1)."""
+    val = float(Decimal(str(t)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    return 0.0 if val == 0.0 else val
+
+
+def max_plausible_word_duration(word_text: str, lang: str = "en") -> float:
+    """
+    Durée maximale plausible d'un mot basée sur son nombre de syllabes phonétiques :
+    max(MIN_WORD_MAX_DUR_SEC, MAX_SYLLABLE_DUR_SEC * syllabes + WORD_BASE_SLACK_SEC).
+    """
+    return ol.max_plausible_word_duration(word_text, lang)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration de l'environnement d'exécution Windows
@@ -609,7 +648,11 @@ def filter_hallucinated_and_classify_emotional_words(words: list, audio_data, sr
 
         # Filtrage uniquement des 'eh'/'euh'/'uh' isolés dans le silence avec très faible probabilité
         if is_short_interj and is_isolated:
-            if (word_v_rms < 0.0035 and rel_to_speech < 0.10) or (prob < 0.45 and snr_ratio < 1.8 and rel_to_speech < 0.18) or (no_speech_p > 0.65 and prob < 0.50):
+            w_lang = str(w.get("lang") or "fr")
+            prob_cutoff = 0.35 if w_lang == "en" else 0.45
+            nospeech_cutoff = 0.75 if w_lang == "en" else 0.65
+            if (word_v_rms < 0.0030 and rel_to_speech < 0.09) or (prob < prob_cutoff and snr_ratio < 1.6 and rel_to_speech < 0.15) or (no_speech_p > nospeech_cutoff and prob < prob_cutoff + 0.05):
+                print_info(f"[Filtre mot] Interjection fantôme supprimée : « {w_txt} » ({ws:.2f}s-{we:.2f}s, prob={prob:.2f}, snr={snr_ratio:.2f})")
                 continue
 
         filtered.append(w)
@@ -704,18 +747,33 @@ def detect_vocal_onset(audio, start_sec: float, prev_end_sec: float = 0.0, sr: i
     p90 = float(np.percentile(rms, 90))
     peak_val = float(np.max(rms))
 
-    if peak_val < 0.0025 or (p90 - p10) < 0.0015:
+    if peak_val < 0.0022 or (p90 - p10) < 0.0012:
         return max(min_bound, round(float(start_sec), 3))
 
-    # Seuil d'attaque vocale : 14% de la dynamique locale au-dessus du plancher de silence
-    onset_thresh = max(0.0025, p10 + 0.14 * (p90 - p10))
+    # Seuil d'attaque vocale sensible aux consonnes initiales douces (/ð/ dans "The", /h/, /s/, /f/)
+    # Plafonné par rapport au plancher de bruit local pour ne pas sauter la consonne avant une voyelle forte
+    onset_thresh = max(0.0022, min(p10 * 3.5 + 0.0015, p10 + 0.08 * (p90 - p10)))
+
+    # Garde-fou musique de fond / bruit ambiant sur le lead-in :
+    # Si les premières trames du lookback sont déjà au-dessus du seuil, il s'agit d'un fond continu
+    # et NON d'une attaque vocale. On exige alors un sursaut d'énergie au-dessus du bruit ambiant
+    # et on ne recule pas de plus de 0.06s pour ne pas caler la réplique dans la musique.
+    lead_frames = min(len(rms), max(2, int(0.035 * sr / hop)))
+    lead_rms = float(np.median(rms[:lead_frames]))
+    if lead_rms >= onset_thresh:
+        effective_thresh = max(onset_thresh * 1.35, lead_rms * 1.35 + 0.0015)
+        min_onset_time = max(min_bound, float(start_sec) - 0.06)
+    else:
+        effective_thresh = onset_thresh
+        min_onset_time = min_bound
 
     # Chercher le premier franchissement de seuil soutenu (au moins 2 trames consécutives)
     for fi in range(n_frames - 1):
-        if rms[fi] >= onset_thresh and rms[fi + 1] >= onset_thresh:
-            t_onset = float(times[fi]) - 0.008
-            t_clamped = max(min_bound, min(float(start_sec) + max_lookahead, t_onset))
-            return max(0.0, round(t_clamped, 3))
+        if rms[fi] >= effective_thresh and rms[fi + 1] >= effective_thresh:
+            t_onset = float(times[fi]) - 0.012
+            if t_onset >= min_onset_time:
+                t_clamped = max(min_bound, min(float(start_sec) + max_lookahead, t_onset))
+                return max(0.0, round(t_clamped, 3))
 
     return max(min_bound, round(float(start_sec), 3))
 
@@ -725,14 +783,16 @@ def trim_speech_start_acoustically(audio_data, start_sec: float, end_sec: float,
     return detect_vocal_onset(audio_data, start_sec, prev_end_sec=max(0.0, start_sec - 0.35), sr=sr, max_lookback=0.25, max_lookahead=min(0.30, max(0.08, (end_sec - start_sec) * 0.6)))
 
 
-def trim_speech_end_acoustically(audio_data, start_sec: float, end_sec: float, sr: int = 16000, blank_thresh_sec: float = 0.12, frame_ms: int = 15) -> float:
+def trim_speech_end_acoustically(audio_data, start_sec: float, end_sec: float, sr: int = 16000, blank_thresh_sec: float = 0.10, frame_ms: int = 15, max_expected_dur: float = None) -> float:
     """
-    Vérifie le signal audio pour détecter tout blanc / temps mort (>= 0.12s)
-    situé à la fin d'une réplique ou d'un mot.
+    Vérifie le signal audio dans la bande vocale (200-3400 Hz) pour détecter tout blanc,
+    musique de fond ou temps mort situé à la fin d'une réplique ou d'un mot.
     Si la personne a fini de parler plus tôt que l'horodatage Whisper, rabat précisément
-    la fin de réplique sur la dernière trame vocale active (+ marge naturelle de 0.025s).
+    la fin sur la dernière trame vocale active (+ marge naturelle de 0.025s).
     """
     if audio_data is None or sr <= 0 or end_sec <= start_sec + 0.08:
+        if max_expected_dur is not None and end_sec - start_sec > max_expected_dur:
+            return round(start_sec + max_expected_dur, 3)
         return round(end_sec, 3)
     import numpy as np
 
@@ -741,36 +801,67 @@ def trim_speech_end_acoustically(audio_data, start_sec: float, end_sec: float, s
     if e_idx <= s_idx:
         return round(end_sec, 3)
 
-    chunk = get_speech_envelope_audio(audio_data[s_idx:e_idx], sr=sr)
+    voice_chunk = get_voice_band_audio(audio_data[s_idx:e_idx], sr=sr)
     frame_len = max(16, int(sr * (frame_ms / 1000.0)))
     hop_len = max(8, frame_len // 3)
-    num_frames = max(1, 1 + (len(chunk) - frame_len) // hop_len)
+    num_frames = max(1, 1 + (len(voice_chunk) - frame_len) // hop_len)
     if num_frames < 2:
-        return round(end_sec, 3)
+        return round(min(end_sec, start_sec + max_expected_dur) if max_expected_dur else end_sec, 3)
 
     idx_mat = np.arange(frame_len)[None, :] + (np.arange(num_frames) * hop_len)[:, None]
-    rms = np.sqrt(np.mean(chunk[idx_mat] ** 2, axis=1))
+    rms = np.sqrt(np.mean(voice_chunk[idx_mat] ** 2, axis=1))
+    hop_sec = hop_len / float(sr)
 
+    # Référence vocale calculée sur la tête active (évite que 7s de musique/bruit post-mot n'écrasent p85)
+    ref_dur = min(1.2, max(0.35, max_expected_dur or 1.0))
+    head_frames = min(num_frames, max(4, int(ref_dur / hop_sec)))
+    head_peak = float(np.percentile(rms[:head_frames], 92)) if head_frames >= 2 else float(np.max(rms))
+    global_p95 = float(np.percentile(rms, 95))
+    voice_peak = max(head_peak, global_p95)
     p10 = float(np.percentile(rms, 10))
-    p85 = float(np.percentile(rms, 85))
-    silence_thresh = max(0.0025, p10 + 0.10 * (p85 - p10))
 
-    blank_frames = max(1, int(blank_thresh_sec / (hop_len / sr)))
-
-    silent_count = 0
-    last_voice_frame = num_frames - 1
-    for f in range(num_frames - 1, -1, -1):
-        if rms[f] < silence_thresh:
-            silent_count += 1
+    # Si la fenêtre dépasse la tête vocale et que la queue a une énergie nettement plus faible (musique/ambiance),
+    # relever le seuil au-dessus du fond sonore pour rabattre la fin sur l'extinction de la voix.
+    if num_frames > head_frames + 8:
+        tail = rms[head_frames:]
+        tail_p80 = float(np.percentile(tail, 80))
+        if tail_p80 < voice_peak * 0.58:
+            silence_thresh = max(0.0025, float(np.percentile(tail, 90)) * 1.12, p10 + 0.25 * (voice_peak - p10))
         else:
+            silence_thresh = max(0.0025, p10 + 0.14 * (voice_peak - p10))
+    else:
+        silence_thresh = max(0.0025, p10 + 0.12 * (voice_peak - p10))
+
+    blank_frames = max(1, int(blank_thresh_sec / hop_sec))
+
+    # Recherche de la dernière trame vocale soutenue (>= 2 trames consécutives au-dessus du seuil)
+    search_end_f = num_frames - 1
+    if max_expected_dur is not None:
+        max_f = min(num_frames - 1, max(4, int((max_expected_dur * 1.35) / hop_sec)))
+        if max_f < num_frames - 1:
+            # Si aucune reprise vocale franche (>= 60% du pic vocal) n'existe au-delà, borner la recherche
+            if float(np.max(rms[max_f:])) < voice_peak * 0.60:
+                search_end_f = max_f
+
+    last_voice_frame = search_end_f
+    found_voice = False
+    for f in range(search_end_f, -1, -1):
+        prev_f = max(0, f - 1)
+        if rms[f] >= silence_thresh and rms[prev_f] >= silence_thresh * 0.85:
             last_voice_frame = f
+            found_voice = True
             break
 
-    if silent_count >= blank_frames:
-        trimmed_sec = start_sec + (last_voice_frame * hop_len / sr) + 0.025
-        return round(max(start_sec + 0.08, min(end_sec, trimmed_sec)), 3)
+    trimmed_sec = end_sec
+    if found_voice and (num_frames - 1 - last_voice_frame) >= blank_frames:
+        trimmed_sec = start_sec + (last_voice_frame * hop_sec) + 0.025
+    elif not found_voice and max_expected_dur is not None:
+        trimmed_sec = start_sec + max_expected_dur
 
-    return round(end_sec, 3)
+    if max_expected_dur is not None:
+        trimmed_sec = min(trimmed_sec, start_sec + max_expected_dur)
+
+    return round(max(start_sec + 0.08, min(end_sec, trimmed_sec)), 3)
 
 
 DIALOGUE_STARTERS = {
@@ -810,8 +901,15 @@ NEVER_PROLONGED = {
     "se", "y", "lui", "me", "te",
     # conjonctions
     "et", "ou", "ni", "que", "qui", "si", "car",
-    # adverbes courts
-    "ne", "pas", "plus", "très", "bien",
+    # adverbes et auxiliaires courts FR
+    "ne", "pas", "plus", "très", "bien", "va", "vas", "vont", "est", "sont", "ai", "as", "a", "ont",
+    # mots-outils et auxiliaires courts EN
+    "the", "an", "to", "of", "in", "on", "at", "by", "for", "from", "with", "into", "over", "under",
+    "and", "or", "but", "if", "so", "as", "than", "that",
+    "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them",
+    "my", "your", "his", "its", "our", "their", "this", "these", "those",
+    "am", "is", "are", "was", "were", "be", "been", "do", "does", "did",
+    "have", "has", "had", "will", "would", "can", "could", "shall", "should", "may", "might", "must", "not"
 }
 
 # Clitiques et pronoms conjoints français phonétiquement liés au mot suivant (jamais de coupure rythmique)
@@ -866,19 +964,18 @@ def refine_word_boundaries_acoustically(words: list, audio_data, sr: int = 16000
         gap_after = (float(words[idx_w + 1]["start"]) - w_end) if idx_w < n_w - 1 else 999.0
 
         L = max(1, len(clean))
-        if clean in FRENCH_CLITICS or L <= 2:
-            max_nat_dur = 0.28
+        w_lang = str(w.get("lang") or "en")
+        max_nat_dur = max_plausible_word_duration(w_txt, w_lang)
+        if clean in FRENCH_CLITICS or clean in ol.EN_PROCLITICS or L <= 2:
             min_dur = 0.08
         elif clean in NEVER_PROLONGED or L <= 4:
-            max_nat_dur = 0.38
             min_dur = 0.11
         else:
-            max_nat_dur = max(0.48, 0.24 + 0.075 * L)
             min_dur = 0.15
 
-        # 1. Mot précédé d'un silence/pause et anormalement étiré vers l'avant :
-        #    avancer w["start"] sur l'attaque vocale réelle sans toucher à w["end"]
-        if gap_before >= 0.18 and dur > max_nat_dur:
+        # 1. Mot précédé d'un silence/pause ou anormalement étiré vers l'avant :
+        #    avancer w["start"] uniquement si un vrai silence initial (>= 60ms) précède l'attaque vocale
+        if (gap_before >= 0.14 or dur > max_nat_dur * 1.15) and dur > max_nat_dur:
             s_samp = max(0, int(w_start * sr))
             e_samp = min(total_samples, int(w_end * sr))
             if e_samp - s_samp >= frame_len * 2:
@@ -890,26 +987,27 @@ def refine_word_boundaries_acoustically(words: list, audio_data, sr: int = 16000
                 voice_ref = rms[tail_start_f:] if len(rms[tail_start_f:]) > 0 else rms
                 peak_rms = float(np.percentile(voice_ref, 90)) if len(voice_ref) > 2 else float(np.max(rms))
                 p10 = float(np.percentile(rms, 10))
-                thresh = max(0.0025, p10 + 0.08 * (peak_rms - p10))
+                thresh = max(0.0022, min(p10 * 3.5 + 0.0015, p10 + 0.08 * (peak_rms - p10)))
                 onset_f = 0
                 for fi in range(nf - 1):
                     if rms[fi] >= thresh and rms[fi + 1] >= thresh:
                         onset_f = fi
                         break
-                acoustic_start = w_start + (onset_f * hop_len / float(sr)) - 0.010
-                min_expected_dur = max(min_dur, min(0.85, 0.055 * L))
-                max_allowed_start = w_end - min_expected_dur
-                new_ws = max(w_start, min(max_allowed_start, acoustic_start))
-                w["start"] = round(min(w_end - min_dur, new_ws), 3)
-                w_start = float(w["start"])
-                dur = w_end - w_start
-        # 1b. Mot précédé d'un grand blanc (gap_before >= 0.22s) mais dont Whisper a placé le début
-        #     trop tard en sautant les premières syllabes (dur < 0.068 * L) :
+                if (onset_f * hop_len / float(sr)) >= 0.06:
+                    acoustic_start = w_start + (onset_f * hop_len / float(sr)) - 0.012
+                    min_expected_dur = max(min_dur, min(0.85, 0.055 * L))
+                    max_allowed_start = w_end - min_expected_dur
+                    new_ws = max(w_start, min(max_allowed_start, acoustic_start))
+                    w["start"] = round(min(w_end - min_dur, new_ws), 3)
+                    w_start = float(w["start"])
+                    dur = w_end - w_start
+        # 1b. Mot précédé d'un grand blanc (gap_before >= 0.18s) mais dont Whisper a placé le début
+        #     trop tard en sautant les premières syllabes ou la consonne d'attaque :
         #     reculer w["start"] sur la vraie attaque vocale après le silence inter-répliques.
-        elif gap_before >= 0.22 and L >= 4 and dur < min(0.85, 0.068 * L):
+        elif gap_before >= 0.18 and L >= 3 and dur < min(0.85, 0.068 * L):
             prev_e = float(words[idx_w - 1]["end"]) if idx_w > 0 else 0.0
-            search_s = max(prev_e + 0.12 if idx_w > 0 else 0.0, w_end - max_nat_dur, w_start - 0.55)
-            if w_start > search_s + 0.05:
+            search_s = max(prev_e + 0.10 if idx_w > 0 else 0.0, w_end - max_nat_dur, w_start - 0.45)
+            if w_start > search_s + 0.04:
                 s_samp = max(0, int(search_s * sr))
                 e_samp = min(total_samples, int(w_end * sr))
                 if e_samp - s_samp >= frame_len * 3:
@@ -921,42 +1019,23 @@ def refine_word_boundaries_acoustically(words: list, audio_data, sr: int = 16000
                     voice_ref = rms[w_start_f:] if len(rms[w_start_f:]) > 0 else rms
                     peak_rms = float(np.percentile(voice_ref, 90)) if len(voice_ref) > 2 else float(np.max(rms))
                     p10 = float(np.percentile(rms, 10))
-                    thresh = max(0.003, p10 + 0.12 * (peak_rms - p10))
+                    thresh = max(0.0022, min(p10 * 3.5 + 0.0015, p10 + 0.08 * (peak_rms - p10)))
                     for fi in range(w_start_f):
                         if rms[fi] >= thresh and rms[min(nf - 1, fi + 1)] >= thresh:
-                            cand_s = search_s + (fi * hop_len / float(sr)) - 0.010
+                            cand_s = search_s + (fi * hop_len / float(sr)) - 0.012
                             w["start"] = round(max(search_s, min(w_start, cand_s)), 3)
                             w_start = float(w["start"])
                             dur = w_end - w_start
                             break
 
-        # 2. Mot suivi d'un silence/pause et anormalement étiré vers l'arrière :
-        #    rabattre w["end"] sur l'extinction vocale réelle sans toucher à w["start"]
-        if gap_after >= 0.18 and dur > max_nat_dur:
-            s_samp = max(0, int(w_start * sr))
-            e_samp = min(total_samples, int(w_end * sr))
-            if e_samp - s_samp >= frame_len * 2:
-                chunk = speech_sig[s_samp:e_samp]
-                nf = 1 + (len(chunk) - frame_len) // hop_len
-                idx_mat = np.arange(frame_len)[None, :] + (np.arange(nf) * hop_len)[:, None]
-                rms = np.sqrt(np.mean(chunk[idx_mat] ** 2, axis=1))
-                head_end_f = min(nf, max(2, int(max_nat_dur / 0.005)))
-                voice_ref = rms[:head_end_f]
-                peak_rms = float(np.percentile(voice_ref, 90)) if len(voice_ref) > 2 else float(np.max(rms))
-                p10 = float(np.percentile(rms, 10))
-                thresh = max(0.003, p10 + 0.16 * (peak_rms - p10))
-                last_f = nf - 1
-                for fi in range(nf - 1, -1, -1):
-                    if rms[fi] >= thresh:
-                        last_f = fi
-                        break
-                if (nf - 1 - last_f) >= 4:
-                    acoustic_end = w_start + (last_f * hop_len / float(sr)) + 0.025
-                    w["end"] = round(max(w_start + min_dur, min(w_end, acoustic_end)), 3)
-                elif dur > max_nat_dur * 1.30 and gap_before < 0.15:
-                    tail_rms = float(np.mean(rms[head_end_f:])) if head_end_f < nf else peak_rms
-                    if tail_rms < peak_rms * 0.45:
-                        w["end"] = round(w_start + max_nat_dur, 3)
+        # 2. Mot suivi d'un silence/pause OU étiré au-delà de sa durée maximale syllabique plausible :
+        #    On rabat w["end"] sur la dernière activité vocale réelle (bande 200-3400 Hz)
+        #    sans jamais dépasser w_start + max_nat_dur.
+        if dur > max_nat_dur:
+            trimmed_w_end = trim_speech_end_acoustically(
+                audio_data, w_start, w_end, sr=sr, blank_thresh_sec=0.08, max_expected_dur=max_nat_dur
+            )
+            w["end"] = round(max(w_start + min_dur, min(w_end, trimmed_w_end, w_start + max_nat_dur)), 3)
 
     return words
 
@@ -1032,8 +1111,16 @@ def align_words_to_text(phrase_text: str, words: list) -> list:
             if start_pos > 0 and phrase_text[start_pos - 1] == '(' and end_word_pos < len(phrase_text) and phrase_text[end_word_pos] == ')':
                 start_pos -= 1
                 end_word_pos += 1
-            while end_word_pos < len(phrase_text) and phrase_text[end_word_pos] in ('.', ',', '…', ';', '!', '?', ':', '-', ')'):
+            while end_word_pos < len(phrase_text) and phrase_text[end_word_pos] in ('.', ',', '…', ';', '!', '?', ':', '-', ')', '»'):
                 end_word_pos += 1
+            # Consommer aussi la ponctuation française précédée d'une espace (« café ? », « Non ! »)
+            look_p = end_word_pos
+            while look_p < len(phrase_text) and phrase_text[look_p] in " \t":
+                look_p += 1
+            if look_p < len(phrase_text) and phrase_text[look_p] in ('?', '!', ';', ':', '»', '…'):
+                while look_p < len(phrase_text) and phrase_text[look_p] in ('?', '!', ';', ':', '»', '.', '…'):
+                    look_p += 1
+                end_word_pos = look_p
             end_pos = end_word_pos
             while end_pos < len(phrase_text) and phrase_text[end_pos] in " \t":
                 end_pos += 1
@@ -1048,8 +1135,15 @@ def align_words_to_text(phrase_text: str, words: list) -> list:
             if start_pos > 0 and phrase_text[start_pos - 1] == '(' and end_word_pos < len(phrase_text) and phrase_text[end_word_pos] == ')':
                 start_pos -= 1
                 end_word_pos += 1
-            while end_word_pos < len(phrase_text) and phrase_text[end_word_pos] in ('.', ',', '…', ';', '!', '?', ':', '-', ')'):
+            while end_word_pos < len(phrase_text) and phrase_text[end_word_pos] in ('.', ',', '…', ';', '!', '?', ':', '-', ')', '»'):
                 end_word_pos += 1
+            look_p = end_word_pos
+            while look_p < len(phrase_text) and phrase_text[look_p] in " \t":
+                look_p += 1
+            if look_p < len(phrase_text) and phrase_text[look_p] in ('?', '!', ';', ':', '»', '…'):
+                while look_p < len(phrase_text) and phrase_text[look_p] in ('?', '!', ';', ':', '»', '.', '…'):
+                    look_p += 1
+                end_word_pos = look_p
             end_pos = end_word_pos
             while end_pos < len(phrase_text) and phrase_text[end_pos] in " \t":
                 end_pos += 1
@@ -1060,18 +1154,221 @@ def align_words_to_text(phrase_text: str, words: list) -> list:
     return word_spans
 
 
-def compute_rhythmic_separators(phrase_text: str, words: list, audio_data=None, sr: int = 16000) -> list:
+def _is_valid_french_split_index(phrase_text: str, split_idx: int, allow_emphatic_pause: bool = False) -> bool:
+    """
+    Vérifie qu'un split_index coupe proprement entre deux mots français :
+    - jamais au milieu d'un mot ;
+    - jamais avant une ponctuation (« café | ? » interdit) ;
+    - jamais après un proclitique/clitique (« de | café », « je | veux » interdits) ;
+    - jamais sur une élision ou un trait d'union (« l'|homme », « vas-|tu » interdits).
+    """
+    if not phrase_text or split_idx <= 1 or split_idx >= len(phrase_text) - 1:
+        return False
+    # Le caractère précédent doit être une espace (début franc du mot suivant)
+    if phrase_text[split_idx - 1] not in (" ", "\t"):
+        return False
+    # Le caractère courant ne doit être ni une espace, ni une ponctuation, ni une apostrophe/tiret
+    if phrase_text[split_idx] in (" ", "\t", "?", "!", ".", ",", ";", ":", "…", "»", ")", "'", "’", "-"):
+        return False
+    # Interdire si ce qui suit immédiatement est une ponctuation après espace
+    rem = phrase_text[split_idx:].lstrip()
+    if not rem or rem[0] in ("?", "!", ".", ",", ";", ":", "…", "»", ")", "'", "’", "-"):
+        return False
+    # Vérifier le token précédant la coupure
+    left_part = phrase_text[:split_idx].rstrip()
+    if not left_part:
+        return False
+    if left_part[-1] in ("'", "’", "-", "«", "("):
+        return False
+    # Si le mot précédent ne se termine pas par une ponctuation forte/intermédiaire,
+    # vérifier que ce n'est pas un clitique/proclitique isolé
+    if left_part[-1] not in (".", "!", "?", ",", ";", ":", "…", ")", "»"):
+        last_tok = re.split(r"[\s'’\-]+", left_part)[-1]
+        clean_last = re.sub(r"[\W_]+", "", last_tok).lower()
+        if clean_last in FRENCH_CLITICS or clean_last in ol.EN_PROCLITICS:
+            emphatic_allowed = {"et", "ou", "mais", "tu", "moi", "toi", "lui", "elle", "nous", "vous", "non", "oui", "alors", "donc"}
+            if allow_emphatic_pause and clean_last in emphatic_allowed:
+                return True
+            return False
+    return True
+
+
+def compute_translated_rhythmic_separators(
+    phrase_text: str,
+    fr_words: list,
+    source_words: list = None,
+    source_pause_boundaries: list = None,
+    phrase_start: float = None,
+    phrase_end: float = None,
+) -> list:
+    """
+    Calcule les séparateurs INNER pour une réplique anglaise traduite en français :
+    - Basé exclusivement sur les pauses acoustiques réelles des mots sources anglais
+      (pause >= INNER_PAUSE_MIN_SEC = 0.25s, ou ponctuation + pause >= INNER_PUNCT_PAUSE_MIN_SEC = 0.12s).
+    - Aucune règle artificielle de point d'appui toutes les 1.05s ni de dérive linéaire.
+    - Réplique courte (<= 2 mots français ou durée <= 1.0s) : aucun séparateur INNER.
+    - Projection sur une frontière de mot français propre (jamais au milieu d'un mot,
+      jamais avant '?', '!', jamais après un clitique ou une élision).
+    - Densité max : au plus 1 INNER par 0.8s de réplique, et >= 0.3s entre deux INNER (après snap 0.1s).
+    """
+    if not fr_words or len(fr_words) <= 2 or not phrase_text:
+        return []
+
+    p_start = float(phrase_start if phrase_start is not None else fr_words[0].get("start", 0.0))
+    p_end = float(phrase_end if phrase_end is not None else fr_words[-1].get("end", p_start))
+    dur = p_end - p_start
+    if dur <= 1.0:
+        return []
+
+    word_spans = align_words_to_text(phrase_text, fr_words)
+    valid_spans = [s for s in word_spans if s[0] < s[1]]
+    if len(valid_spans) < 2:
+        return []
+
+    if source_pause_boundaries is None and source_words:
+        tokens = [str(w.get("word", "")) for w in fr_words]
+        _, source_pause_boundaries = ol.retime_words(source_words, tokens, return_groups=True)
+
+    # Si source_pause_boundaries est disponible, filtrer les vraies pauses acoustiques sources
+    candidates = []
+    if source_pause_boundaries:
+        for b in source_pause_boundaries:
+            p_dur = float(b.get("pause_dur", 0.0))
+            has_punct = bool(b.get("has_punct", False))
+            if p_dur < INNER_PAUSE_MIN_SEC and not (has_punct and p_dur >= INNER_PUNCT_PAUSE_MIN_SEC):
+                continue
+            left_idx = int(b.get("left_token_idx", -1))
+            right_idx = int(b.get("right_token_idx", -1))
+            if left_idx < 0 or right_idx <= left_idx or right_idx >= len(word_spans):
+                continue
+
+            # Choisir une frontière de mot français valide (éviter les clitiques non accentués)
+            chosen_right = None
+            for cand_r in (right_idx, right_idx + 1, right_idx - 1):
+                if 1 <= cand_r < len(word_spans):
+                    s_pos = word_spans[cand_r][0]
+                    is_emph = (p_dur >= 0.10 or has_punct)
+                    if _is_valid_french_split_index(phrase_text, s_pos, allow_emphatic_pause=is_emph):
+                        chosen_right = cand_r
+                        break
+            if chosen_right is None:
+                continue
+
+            split_idx = word_spans[chosen_right][0]
+            sep_t = snap_tenth(float(b.get("pause_end", fr_words[chosen_right].get("start", p_start))))
+            candidates.append({
+                "time": sep_t,
+                "split_index": split_idx,
+                "pause_dur": p_dur,
+            })
+
+    # Filet d'appui sur les ponctuations fortes / respiratoires françaises si aucun candidat trouvé ou réplique longue (>1.6s)
+    if not candidates or dur >= 1.6:
+        for i in range(len(word_spans) - 1):
+            start_pos, end_pos, end_word_pos, w_curr = word_spans[i]
+            next_start_pos, _, _, w_next = word_spans[i + 1]
+            w_end = float(w_curr.get("end", 0.0))
+            next_start = float(w_next.get("start", w_end))
+            gap = next_start - w_end
+            word_slice = phrase_text[start_pos:end_word_pos]
+            has_punct = any(word_slice.rstrip().endswith(p) for p in (".", "!", "?", ",", ";", ":", "—", "…"))
+            if not has_punct or gap < INNER_PUNCT_PAUSE_MIN_SEC:
+                continue
+            is_emph = (gap >= 0.10 or has_punct)
+            if not _is_valid_french_split_index(phrase_text, next_start_pos, allow_emphatic_pause=is_emph):
+                continue
+            cand_t = snap_tenth(next_start)
+            if not any(abs(c["time"] - cand_t) < 0.20 or c["split_index"] == next_start_pos for c in candidates):
+                candidates.append({
+                    "time": cand_t,
+                    "split_index": next_start_pos,
+                    "pause_dur": max(gap, 0.15),
+                })
+    else:
+        # Repli sur les écarts réels présents dans fr_words si source_words n'a pas été fourni
+        for i in range(len(word_spans) - 1):
+            start_pos, end_pos, end_word_pos, w_curr = word_spans[i]
+            next_start_pos, _, _, w_next = word_spans[i + 1]
+            w_end = float(w_curr.get("end", 0.0))
+            next_start = float(w_next.get("start", w_end))
+            gap = next_start - w_end
+            word_slice = phrase_text[start_pos:end_word_pos]
+            has_punct = any(word_slice.rstrip().endswith(p) for p in (".", "!", "?", ",", ";", ":", "—", "…"))
+            if gap < INNER_PAUSE_MIN_SEC and not (has_punct and gap >= INNER_PUNCT_PAUSE_MIN_SEC):
+                continue
+            is_emph = (gap >= 0.10 or has_punct)
+            if not _is_valid_french_split_index(phrase_text, next_start_pos, allow_emphatic_pause=is_emph):
+                continue
+            candidates.append({
+                "time": snap_tenth(next_start),
+                "split_index": next_start_pos,
+                "pause_dur": gap,
+            })
+
+    if not candidates:
+        return []
+
+    # Plafond de densité : au plus 1 INNER par 0.8s de réplique (ex: 1.5s -> max 1 INNER, 2.4s -> max 3 INNER)
+    max_inners = max(1, int(dur / INNER_DENSITY_WINDOW_SEC))
+    # Prioriser les pauses les plus franches si le nombre de candidats dépasse max_inners
+    candidates_by_strength = sorted(candidates, key=lambda c: (-c["pause_dur"], c["time"]))
+    p_start_snap = snap_tenth(p_start)
+    p_end_snap = snap_tenth(p_end)
+
+    selected = []
+    for cand in candidates_by_strength:
+        if len(selected) >= max_inners:
+            break
+        t = cand["time"]
+        s_idx = cand["split_index"]
+        # Doit être à >= 0.1s (et même >= 0.2s) de START et END après snap 0.1s
+        if t < snap_tenth(p_start_snap + MIN_PHRASE_GAP_SEC) or t > snap_tenth(p_end_snap - MIN_PHRASE_GAP_SEC):
+            continue
+        # Au moins INNER_MIN_INTERVAL_SEC (0.3s) entre deux INNER, et ordre strict temps/texte
+        conflict = False
+        for ex in selected:
+            if abs(t - ex["time"]) < INNER_MIN_INTERVAL_SEC - 1e-6 or s_idx == ex["split_index"]:
+                conflict = True
+                break
+            if (t < ex["time"] and s_idx >= ex["split_index"]) or (t > ex["time"] and s_idx <= ex["split_index"]):
+                conflict = True
+                break
+        if not conflict:
+            selected.append({"time": t, "split_index": s_idx})
+
+    selected.sort(key=lambda s: (s["time"], s["split_index"]))
+    return selected
+
+
+def compute_rhythmic_separators(
+    phrase_text: str,
+    words: list,
+    audio_data=None,
+    sr: int = 16000,
+    translated: bool = False,
+    source_words: list = None,
+    source_pause_boundaries: list = None,
+    phrase_start: float = None,
+    phrase_end: float = None,
+) -> list:
     """
     Calcule les séparateurs rythmiques internes (INNER) au sein d'une réplique :
-    1. Pour chaque mot suivi d'une vraie pause acoustique interne (gap >= 0.18s, ou >= 0.14s avec ponctuation) :
-       REFERME le mot à sa fin exacte (w_end) via un séparateur de clôture (split_index = end_word_pos)
-       et OUVRE le mot suivant à son début exact (next_start) via un séparateur d'attaque (split_index = next_start_pos).
-    2. Pour les articulations syntaxiques naturelles (ponctuation intermédiaire ',', ';', ':', '?'...)
-       ou les groupes de souffle longs (>= 1.35s), pose un séparateur INNER unique au début du mot suivant,
-       sans surcharger les phrases courtes.
+    - Si `translated=True` ou `source_words` est fourni : délègue à `compute_translated_rhythmic_separators`
+      (uniquement les vraies pauses acoustiques sources mappées sur des frontières de mots français propres).
+    - Sinon (français natif) : conserve le comportement natif sur les pauses acoustiques et articulations.
     """
     if not words or len(words) < 2 or not phrase_text:
         return []
+
+    if translated or source_words is not None or source_pause_boundaries is not None:
+        return compute_translated_rhythmic_separators(
+            phrase_text,
+            words,
+            source_words=source_words,
+            source_pause_boundaries=source_pause_boundaries,
+            phrase_start=phrase_start,
+            phrase_end=phrase_end,
+        )
 
     word_spans = align_words_to_text(phrase_text, words)
     valid_spans = [s for s in word_spans if s[0] < s[1]]
@@ -1080,8 +1377,10 @@ def compute_rhythmic_separators(phrase_text: str, words: list, audio_data=None, 
 
     separators = []
     p_len = len(phrase_text)
-    phrase_start = float(words[0].get("start", 0.0))
-    phrase_end = float(words[-1].get("end", phrase_start + 1.0))
+    phrase_start = float(phrase_start if phrase_start is not None else words[0].get("start", 0.0))
+    phrase_end = float(phrase_end if phrase_end is not None else words[-1].get("end", phrase_start + 1.0))
+    if len(words) <= 2 or (phrase_end - phrase_start) <= 1.0:
+        return []
     last_sep_time = phrase_start
 
     def add_sep(t, s_idx, min_time_gap: float = 0.25, allow_adjacent_split: bool = False):
@@ -1099,6 +1398,10 @@ def compute_rhythmic_separators(phrase_text: str, words: list, audio_data=None, 
 
         if s_idx > 0 and s_idx < p_len:
             if phrase_text[s_idx - 1] in ("'", "’", "-") or phrase_text[s_idx] in ("'", "’", "-"):
+                return False
+            # Interdire de couper juste avant une ponctuation isolée (« café | ? »)
+            rem = phrase_text[s_idx:].lstrip()
+            if not rem or rem[0] in ("?", "!", ".", ",", ";", ":", "…", "»", ")"):
                 return False
 
         t_round = round(float(t), 3)
@@ -1153,17 +1456,26 @@ def compute_rhythmic_separators(phrase_text: str, words: list, audio_data=None, 
                 is_repetition = (w_clean == next_clean and len(w_clean) >= 2)
                 is_bo_bf = w_curr.get("word", "").strip().upper() in ("(BO)", "(BF)") or w_next.get("word", "").strip().upper() in ("(BO)", "(BF)")
 
-                if is_clitic:
+                if is_clitic or w_clean in ol.EN_PROCLITICS:
                     continue
 
-                # Pivot syntaxique, pause interne, (BO)/(BF) ou répétition -> un seul séparateur INNER au début du mot suivant
-                if gap >= 0.14 or is_punct or is_bo_bf or is_repetition:
-                    if (next_start - last_sep_time) >= 0.30 and (phrase_end - next_start) >= 0.28:
-                        add_sep(round(float(next_start), 3), next_start_pos, min_time_gap=0.28)
-                # Phrase longue sans ponctuation -> point d'appui rythmique modéré (toutes les ~1.4s sur un mot plein)
-                elif (next_start - last_sep_time) >= 1.35 and (phrase_end - next_start) >= 0.55:
-                    if w_clean not in NEVER_PROLONGED and len(w_clean) >= 3 and (dur >= 0.24 or gap >= 0.04):
-                        add_sep(round(float(next_start), 3), next_start_pos, min_time_gap=0.50)
+                if gap >= 0.16 or (gap >= 0.12 and is_punct):
+                    add_sep(round(float(w_end), 3), end_word_pos, min_time_gap=0.10, allow_adjacent_split=True)
+                    add_sep(round(float(next_start), 3), next_start_pos, min_time_gap=0.10, allow_adjacent_split=True)
+                    continue
+
+                last_anchor_t = separators[-1]["time"] if separators else phrase_start
+                last_anchor_i = separators[-1]["split_index"] if separators else 0
+                span_chars = max(1, p_len - last_anchor_i)
+                t_lin = last_anchor_t + ((next_start_pos - last_anchor_i) / float(span_chars)) * max(0.05, phrase_end - last_anchor_t)
+                drift = abs(next_start - t_lin)
+
+                if gap >= 0.10 or is_punct or is_bo_bf or is_repetition or drift >= 0.14:
+                    if (next_start - last_sep_time) >= 0.28 and (phrase_end - next_start) >= 0.25:
+                        add_sep(round(float(next_start), 3), next_start_pos, min_time_gap=0.26)
+                elif (next_start - last_sep_time) >= 1.05 and (phrase_end - next_start) >= 0.45:
+                    if w_clean not in NEVER_PROLONGED and len(w_clean) >= 3 and (dur >= 0.20 or gap >= 0.03):
+                        add_sep(round(float(next_start), 3), next_start_pos, min_time_gap=0.42)
 
     separators.sort(key=lambda s: (s["split_index"], s["time"]))
     return separators
@@ -1173,31 +1485,35 @@ def deduplicate_adjacent_words(words: list) -> list:
     """
     Élimine les dédoublements accidentels de tokens générés par Whisper ainsi que les
     boucles d'hallucinations dégénérées (ex: 'aller' répété 15 fois), tout en préservant
-    scrupuleusement les vraies répétitions naturelles du doublage (ex: 'très très', 'non non', 'oui oui').
+    scrupuleusement les vraies répétitions naturelles du doublage (ex: 'très très', 'non non', 'no, no').
     """
     if not words or len(words) < 2:
         return words
 
-    # Étape 1 : Fusion des micro-tokens accidentels de Whisper (<0.04s)
+    # Étape 1 : Fusion des micro-tokens accidentels de Whisper (<0.035s sans ponctuation)
     step1 = []
     i = 0
     while i < len(words):
         w = words[i]
         if i < len(words) - 1:
             w_next = words[i + 1]
-            t1 = norm_word(w.get("word", ""))
-            t2 = norm_word(w_next.get("word", ""))
+            raw1 = str(w.get("word", ""))
+            raw2 = str(w_next.get("word", ""))
+            t1 = norm_word(raw1)
+            t2 = norm_word(raw2)
             dur1 = float(w.get("end", 0.0)) - float(w.get("start", 0.0))
             dur2 = float(w_next.get("end", 0.0)) - float(w_next.get("start", 0.0))
             gap = float(w_next.get("start", 0.0)) - float(w.get("end", 0.0))
+            has_punct1 = any(p in raw1 for p in (",", ".", "!", "?", ";", ":"))
 
-            if t1 and t2 and t1 == t2:
-                if min(dur1, dur2) < 0.04 and gap < 0.08:
-                    chosen_word = w_next.get("word", "")
+            if t1 and t2 and t1 == t2 and not has_punct1:
+                if min(dur1, dur2) < 0.035 and gap < 0.04:
+                    print_info(f"[Déduplication] Micro-token doublon fusionné : « {raw1} » + « {raw2} » ({w.get('start', 0):.2f}s)")
+                    chosen_word = raw2
                     if chosen_word.endswith("...") or chosen_word.endswith("…"):
-                        chosen_word = w.get("word", "").rstrip(".…")
+                        chosen_word = raw1.rstrip(".…")
                     if not chosen_word:
-                        chosen_word = w_next.get("word", "").rstrip(".…")
+                        chosen_word = raw2.rstrip(".…")
                     merged_word = {
                         "word": chosen_word,
                         "start": min(float(w["start"]), float(w_next["start"])),
@@ -1206,6 +1522,8 @@ def deduplicate_adjacent_words(words: list) -> list:
                     }
                     if "speaker" in w or "speaker" in w_next:
                         merged_word["speaker"] = w.get("speaker") or w_next.get("speaker")
+                    if "lang" in w or "lang" in w_next:
+                        merged_word["lang"] = w.get("lang") or w_next.get("lang")
                     step1.append(merged_word)
                     i += 2
                     continue
@@ -1221,16 +1539,30 @@ def deduplicate_adjacent_words(words: list) -> list:
         while (i + run_len) < len(step1) and norm_word(step1[i + run_len].get("word", "")) == nw_curr and len(nw_curr) >= 2:
             run_len += 1
 
-        if run_len >= 3:
-            # Boucle d'hallucination détectée ! (ex: 15 fois "aller")
-            # Si run_len >= 4, on ne garde qu'une seule occurrence, si 3 on en garde 2 au maximum.
+        # Préservation stricte des répétitions intentionnelles (exclamations, avertissements, cris)
+        # Ex: "Non ! Non ! Non !" ou "Run ! Run !" ou "Attention ! Attention !"
+        run_words = step1[i:i + run_len]
+        has_run_punct = any(any(p in str(w.get("word", "")) for p in ("!", "?", ".", ",", "—", "…")) for w in run_words)
+        has_run_pauses = any(
+            (float(run_words[k + 1].get("start", 0.0)) - float(run_words[k].get("end", 0.0))) >= 0.08
+            for k in range(len(run_words) - 1)
+        ) if len(run_words) > 1 else False
+        is_intentional_repetition = has_run_punct or has_run_pauses or any(
+            (float(w.get("end", 0.0)) - float(w.get("start", 0.0))) >= 0.25 for w in run_words
+        )
+
+        if run_len >= 3 and not is_intentional_repetition:
             max_keep = 1 if run_len >= 4 else 2
+            print_info(f"[Déduplication] Boucle de répétition réduite ({run_len}x -> {max_keep}x) : « {step1[i].get('word', '')} »")
             for k in range(max_keep):
                 step2.append(step1[i + k])
             i += run_len
         else:
-            step2.append(step1[i])
-            i += 1
+            # Conserver toutes les occurrences intentionnelles (jusqu'à 6)
+            keep_count = min(run_len, 6)
+            for k in range(keep_count):
+                step2.append(step1[i + k])
+            i += run_len
 
     # Étape 3 : Élimination des boucles d'hallucination de séquences/n-grammes répétés (ex: "c'est bon c'est bon c'est bon")
     out = step2
@@ -1264,9 +1596,23 @@ def merge_split_french_words(words: list) -> list:
     """
     Rassemble les mots composés français et les contractions avec apostrophes
     qui ont été découpés par inadvertance en plusieurs tokens par Whisper.
+    Les mots étiquetés anglais (lang == "en") ne sont jamais fusionnés ni modifiés :
+    les règles d'élision françaises y casseraient « 'cause », « 'em », « I'm »...
     """
     if not words or len(words) < 2:
         return words
+
+    def _combine(a: dict, b: dict, text: str, prob: float) -> dict:
+        out = {
+            "word": text,
+            "start": min(float(a.get("start", 0.0)), float(b.get("start", 0.0))),
+            "end": max(float(a.get("end", 0.0)), float(b.get("end", 0.0))),
+            "prob": prob,
+        }
+        if "lang" in a or "lang" in b:
+            out["lang"] = a.get("lang") or b.get("lang")
+        return out
+
     changed = True
     passes = 0
     curr_words = words
@@ -1277,6 +1623,7 @@ def merge_split_french_words(words: list) -> list:
         i = 0
         while i < len(curr_words):
             w = dict(curr_words[i])
+            is_en = (w.get("lang") == "en")
             if i < len(curr_words) - 1:
                 w_next = dict(curr_words[i + 1])
                 w1_txt = w.get("word", "").strip()
@@ -1285,82 +1632,60 @@ def merge_split_french_words(words: list) -> list:
                 w2_clean = re.sub(r"[^\w]", "", w2_txt).lower()
                 comb_prob = max(float(w.get("prob", 0.85)), float(w_next.get("prob", 0.85)))
 
-                # 1. aujourd + hui (ou d'aujourd + hui)
-                if (w1_clean == "aujourd" or w1_clean.endswith("aujourd")) and (w2_clean.startswith("hui") or w2_clean == "hui"):
-                    punct = re.sub(r"^['’\w]+", "", w2_txt)
-                    prefix = "d'" if (w1_clean.startswith("d") or w1_txt.lower().startswith("d'")) else ""
-                    combined_word = f"{prefix}aujourd'hui{punct}"
-                    merged.append({
-                        "word": combined_word,
-                        "start": min(float(w.get("start", 0.0)), float(w_next.get("start", 0.0))),
-                        "end": max(float(w.get("end", 0.0)), float(w_next.get("end", 0.0))),
-                        "prob": comb_prob,
-                    })
+                # 0. Contractions anglaises coupées en deux tokens (ex: "I" + "'m", "don" + "'t", "we" + "'ll")
+                if re.match(r"^['’](?:m|re|ve|ll|d|s|t)\b", w2_txt, flags=re.IGNORECASE) or re.match(r"^n['’]t\b", w2_txt, flags=re.IGNORECASE):
+                    merged.append(_combine(w, w_next, f"{w1_txt}{w2_txt.replace(chr(8217), chr(39))}", comb_prob))
                     changed = True
                     i += 2
                     continue
 
-                # 2. Contractions françaises avec élision (c', d', l', j', m', t', s', n', qu', etc.)
-                elision_match = re.match(r"^([cCdDjJlLmMntTsqQ]|qu|Qu|jusqu|lorsqu|puisqu|presqu|quelqu)['’]$", w1_txt)
-                if elision_match:
-                    combined_word = f"{w1_txt}{w2_txt.lstrip('\'’')}"
-                    merged.append({
-                        "word": combined_word,
-                        "start": min(float(w.get("start", 0.0)), float(w_next.get("start", 0.0))),
-                        "end": max(float(w.get("end", 0.0)), float(w_next.get("end", 0.0))),
-                        "prob": comb_prob,
-                    })
-                    changed = True
-                    i += 2
-                    continue
-
-                # 3. Mot débutant par une apostrophe collée au mot précédent (ex: "d" + "'accord" ou "c" + "'est")
-                if (w2_txt.startswith("'") or w2_txt.startswith("’")) and w1_clean in {"c", "d", "l", "j", "m", "t", "s", "n", "qu"}:
-                    combined_word = f"{w1_clean}'{w2_txt.lstrip('\'’')}"
-                    merged.append({
-                        "word": combined_word,
-                        "start": min(float(w.get("start", 0.0)), float(w_next.get("start", 0.0))),
-                        "end": max(float(w.get("end", 0.0)), float(w_next.get("end", 0.0))),
-                        "prob": comb_prob,
-                    })
-                    changed = True
-                    i += 2
-                    continue
-
-                # 4. Trait d'union coupé en deux tokens (ex: "est-" + "ce", "peut-" + "être", "rendez-" + "vous", etc.)
-                if w1_txt.endswith("-") or w2_txt.startswith("-"):
-                    combined_word = f"{w1_txt.rstrip('-')}-{w2_txt.lstrip('-')}"
-                    merged.append({
-                        "word": combined_word,
-                        "start": min(float(w.get("start", 0.0)), float(w_next.get("start", 0.0))),
-                        "end": max(float(w.get("end", 0.0)), float(w_next.get("end", 0.0))),
-                        "prob": comb_prob,
-                    })
-                    changed = True
-                    i += 2
-                    continue
-
-                # 5. Inversion interrogative / mots composés fréquents sans trait d'union explicite dans Whisper
-                gap = float(w_next.get("start", 0.0)) - float(w.get("end", 0.0))
-                if gap < 0.20:
-                    if (w1_clean in {"est", "quest"} and w2_clean == "ce") or \
-                       (w1_clean == "peut" and w2_clean in {"être", "etre"}) or \
-                       (w1_clean == "rendez" and w2_clean == "vous") or \
-                       (w1_clean in {"vas", "va"} and w2_clean == "y"):
+                if not is_en and w_next.get("lang") != "en":
+                    # 1. aujourd + hui (ou d'aujourd + hui)
+                    if (w1_clean == "aujourd" or w1_clean.endswith("aujourd")) and (w2_clean.startswith("hui") or w2_clean == "hui"):
                         punct = re.sub(r"^['’\w]+", "", w2_txt)
-                        combined_word = f"{w1_txt}-{w2_clean}{punct}"
-                        merged.append({
-                            "word": combined_word,
-                            "start": min(float(w.get("start", 0.0)), float(w_next.get("start", 0.0))),
-                            "end": max(float(w.get("end", 0.0)), float(w_next.get("end", 0.0))),
-                            "prob": comb_prob,
-                        })
+                        prefix = "d'" if (w1_clean.startswith("d") or w1_txt.lower().startswith("d'")) else ""
+                        merged.append(_combine(w, w_next, f"{prefix}aujourd'hui{punct}", comb_prob))
                         changed = True
                         i += 2
                         continue
 
+                    # 2. Contractions françaises avec élision (c', d', l', j', m', t', s', n', qu', etc.)
+                    elision_match = re.match(r"^([cCdDjJlLmMntTsqQ]|qu|Qu|jusqu|lorsqu|puisqu|presqu|quelqu)['’]$", w1_txt)
+                    if elision_match:
+                        merged.append(_combine(w, w_next, f"{w1_txt}{w2_txt.lstrip(chr(39) + chr(8217))}", comb_prob))
+                        changed = True
+                        i += 2
+                        continue
+
+                    # 3. Mot débutant par une apostrophe collée au mot précédent (ex: "d" + "'accord" ou "c" + "'est")
+                    if (w2_txt.startswith("'") or w2_txt.startswith("’")) and w1_clean in {"c", "d", "l", "j", "m", "t", "s", "n", "qu"}:
+                        merged.append(_combine(w, w_next, f"{w1_clean}'{w2_txt.lstrip(chr(39) + chr(8217))}", comb_prob))
+                        changed = True
+                        i += 2
+                        continue
+
+                    # 4. Trait d'union coupé en deux tokens (ex: "est-" + "ce", "peut-" + "être", "rendez-" + "vous", etc.)
+                    if w1_txt.endswith("-") or w2_txt.startswith("-"):
+                        merged.append(_combine(w, w_next, f"{w1_txt.rstrip('-')}-{w2_txt.lstrip('-')}", comb_prob))
+                        changed = True
+                        i += 2
+                        continue
+
+                    # 5. Inversion interrogative / mots composés fréquents sans trait d'union explicite dans Whisper
+                    gap = float(w_next.get("start", 0.0)) - float(w.get("end", 0.0))
+                    if gap < 0.20:
+                        if (w1_clean in {"est", "quest"} and w2_clean == "ce") or \
+                           (w1_clean == "peut" and w2_clean in {"être", "etre"}) or \
+                           (w1_clean == "rendez" and w2_clean == "vous") or \
+                           (w1_clean in {"vas", "va"} and w2_clean == "y"):
+                            punct = re.sub(r"^['’\w]+", "", w2_txt)
+                            merged.append(_combine(w, w_next, f"{w1_txt}-{w2_clean}{punct}", comb_prob))
+                            changed = True
+                            i += 2
+                            continue
+
             w_txt = w.get("word", "")
-            if (w_txt.startswith("'") or w_txt.startswith("’")) and not any(w_txt.lower().startswith(p) for p in ["c'", "d'", "l'", "j'", "m'", "t'", "s'", "n'", "qu'"]):
+            if (not is_en) and (w_txt.startswith("'") or w_txt.startswith("’")) and not any(w_txt.lower().startswith(p) for p in ["c'", "d'", "l'", "j'", "m'", "t'", "s'", "n'", "qu'"]):
                 w["word"] = w_txt.lstrip("'’")
 
             merged.append(w)
@@ -1430,12 +1755,83 @@ def align_phrase_words_with_cleaned_text(phrase_words: list, cleaned_text: str) 
     return new_words if new_words else phrase_words
 
 
+def _phrase_lang(words: list, default: str = "fr") -> str:
+    """Langue d'une réplique = langue majoritaire (pondérée par la durée) de ses mots étiquetés."""
+    weight = {}
+    for w in words:
+        lg = w.get("lang")
+        if lg:
+            weight[lg] = weight.get(lg, 0.0) + max(0.05, float(w.get("end", 0.0)) - float(w.get("start", 0.0)))
+    return max(weight, key=weight.get) if weight else (default or "fr")
+
+
+def _build_phrase(current_words: list, phrase_start: float, phrase_end: float, lang: str):
+    """
+    Construit une réplique (texte nettoyé + mots horodatés réalignés) à partir d'une liste de mots.
+    Retourne None si le texte nettoyé ne contient rien d'exploitable.
+    """
+    if not current_words:
+        return None
+    phrase_start = float(current_words[0].get("start", phrase_start))
+    phrase_end = float(current_words[-1].get("end", phrase_end))
+    current_words[0]["start"] = round(phrase_start, 3)
+    current_words[-1]["end"] = round(phrase_end, 3)
+
+    phrase_lang = _phrase_lang(current_words, lang)
+    raw_text = " ".join(cw.get("word", "").strip() for cw in current_words)
+    cleaned = re.sub(r"[\s,;]+$", "", clean_text(raw_text, phrase_lang)).strip()
+    if not cleaned or not any(c.isalnum() for c in cleaned):
+        return None
+
+    start_sec = round(phrase_start, 3)
+    end_sec = round(max(phrase_start + 0.15, phrase_end), 3)
+    if end_sec <= start_sec:
+        end_sec = round(start_sec + 0.20, 3)
+
+    phrase_words = []
+    for cw in current_words:
+        w_str = cw.get("word", "").strip()
+        if w_str and any(c.isalnum() for c in w_str):
+            pw = {
+                "word": w_str,
+                "start": round(float(cw.get("start", 0.0)), 3),
+                "end": round(min(end_sec, float(cw.get("end", 0.0))), 3),
+            }
+            if "speaker" in cw:
+                pw["speaker"] = cw["speaker"]
+            if "lang" in cw:
+                pw["lang"] = cw["lang"]
+            phrase_words.append(pw)
+    if phrase_words:
+        phrase_words = align_phrase_words_with_cleaned_text(phrase_words, cleaned)
+        phrase_words[-1]["word"] = re.sub(r"[,;]+$", "", phrase_words[-1]["word"]).strip() or phrase_words[-1]["word"]
+        phrase_words[-1]["end"] = min(phrase_words[-1]["end"], end_sec)
+    else:
+        tokens = [t for t in cleaned.split() if any(c.isalnum() for c in t)]
+        if tokens:
+            step = max(0.1, end_sec - start_sec) / len(tokens)
+            for ti, tok in enumerate(tokens):
+                phrase_words.append({
+                    "word": tok,
+                    "start": round(start_sec + ti * step, 3),
+                    "end": round(start_sec + (ti + 1) * step, 3),
+                })
+    if not phrase_words:
+        return None
+    return {"start": start_sec, "end": end_sec, "text": cleaned, "words": phrase_words, "lang": phrase_lang}
+
+
+_ABBREVIATIONS = {"m", "mr", "mrs", "ms", "mme", "mlle", "dr", "jr", "sr", "st", "ste"}
+
+
 def segment_words_into_clean_phrases(words: list, silence_intervals: list = None, pause_threshold: float = 0.38, lang: str = "fr", audio_data=None, sr: int = 16000) -> list:
     """
     Découpe les mots en répliques naturelles et complètes pour la bande rythmo :
     - Pause de respiration naturelle (>= 0.32s).
     - Ponctuation forte (?, !, ., :) marquant la fin d'une phrase complète ou suivie d'un décrochage.
     - Ponctuation intermédiaire (virgule, point-virgule) avec pause nette (>= 0.25s).
+    La langue de chaque réplique (clé "lang") est déduite des mots étiquetés, ce qui permet de
+    mélanger français et anglais dans un même fichier.
     """
     if not words:
         return []
@@ -1466,13 +1862,14 @@ def segment_words_into_clean_phrases(words: list, silence_intervals: list = None
         prev_word_text = current_words[-1].get("word", "").strip()
         p_norm = norm_word(prev_word_text)
         w_norm = norm_word(w_text)
+        prev_is_en = (current_words[-1].get("lang") == "en")
 
         # 1. Seuil de pause naturelle (>= 0.32s est une vraie pause / respiration entre répliques)
         is_pause = (gap >= 0.32)
 
         # 2. Ponctuation forte (?, !, ., :, ...)
         is_ellipsis = prev_word_text.endswith("…") or prev_word_text.endswith("...")
-        is_abbrev = prev_word_text.endswith(".") and p_norm in {"m", "mr", "mme", "mlle", "dr", "st", "ste"}
+        is_abbrev = prev_word_text.endswith(".") and p_norm in _ABBREVIATIONS
         is_strong_punct = any(prev_word_text.endswith(p) for p in ["?", "!", ".", ":"]) and not is_abbrev
         split_strong_punct = (
             (is_strong_punct and not is_ellipsis and (gap >= 0.06 or (len(current_words) >= 2 and phrase_duration >= 0.65)))
@@ -1496,7 +1893,7 @@ def segment_words_into_clean_phrases(words: list, silence_intervals: list = None
                     p_f0 = extract_local_pitch(audio_data, prev_win_s, prev_end, sr=sr)
                     n_f0 = extract_local_pitch(audio_data, w_start, next_win_e, sr=sr)
                     if p_f0 > 65.0 and n_f0 > 65.0:
-                        semitone_jump = abs(12.0 * float(__import__("numpy").log2(n_f0 / p_f0)))
+                        semitone_jump = abs(12.0 * float(np.log2(n_f0 / p_f0)))
                         if semitone_jump >= 3.8:
                             split_speaker_turn = True
 
@@ -1523,56 +1920,16 @@ def segment_words_into_clean_phrases(words: list, silence_intervals: list = None
            (p_norm in {"c", "d", "l", "j", "m", "t", "s", "n", "qu", "jusqu", "lorsqu", "puisqu", "presqu", "quelqu"} and gap < 0.45):
             should_split = False
         elif (p_norm in FRENCH_CLITICS and p_norm not in {"moi", "toi", "lui", "vous", "nous", "elle", "elles", "un", "une"}) and \
+             not prev_is_en and not is_strong_punct and not is_soft_punct and not is_ellipsis and gap < 0.35:
+            should_split = False
+        elif prev_is_en and p_norm in ol.EN_PROCLITICS and \
              not is_strong_punct and not is_soft_punct and not is_ellipsis and gap < 0.35:
             should_split = False
 
         if should_split:
-            phrase_end = prev_end
-            if current_words:
-                phrase_start = float(current_words[0].get("start", phrase_start))
-                phrase_end = float(current_words[-1].get("end", phrase_end))
-            current_words[0]["start"] = round(float(current_words[0].get("start", phrase_start)), 3)
-            current_words[-1]["end"] = round(float(current_words[-1].get("end", phrase_end)), 3)
-
-            raw_text = " ".join(cw.get("word", "").strip() for cw in current_words)
-            cleaned = clean_text(raw_text, lang)
-            if cleaned and any(c.isalnum() for c in cleaned):
-                start_sec = round(phrase_start, 3)
-                end_sec = round(max(phrase_start + 0.15, phrase_end), 3)
-                if end_sec <= start_sec:
-                    end_sec = round(start_sec + 0.20, 3)
-
-                phrase_words = [
-                    {
-                        "word": cw.get("word", "").strip(),
-                        "start": round(float(cw.get("start", 0.0)), 3),
-                        "end": round(min(end_sec, float(cw.get("end", 0.0))), 3),
-                    }
-                    for cw in current_words
-                    if cw.get("word", "").strip() and any(c.isalnum() for c in cw.get("word", ""))
-                ]
-                if phrase_words:
-                    phrase_words = align_phrase_words_with_cleaned_text(phrase_words, cleaned)
-                    phrase_words[-1]["end"] = min(phrase_words[-1]["end"], end_sec)
-                else:
-                    tokens = [t for t in cleaned.split() if any(c.isalnum() for c in t)]
-                    if tokens:
-                        dur = max(0.1, end_sec - start_sec)
-                        step = dur / len(tokens)
-                        for ti, tok in enumerate(tokens):
-                            phrase_words.append({
-                                "word": tok,
-                                "start": round(start_sec + ti * step, 3),
-                                "end": round(start_sec + (ti + 1) * step, 3),
-                            })
-
-                if phrase_words:
-                    phrases.append({
-                        "start": start_sec,
-                        "end": end_sec,
-                        "text": cleaned,
-                        "words": phrase_words,
-                    })
+            built = _build_phrase(current_words, phrase_start, prev_end, lang)
+            if built:
+                phrases.append(built)
             current_words = [w]
             phrase_start = w_start
         else:
@@ -1580,50 +1937,9 @@ def segment_words_into_clean_phrases(words: list, silence_intervals: list = None
 
     # Fermer la dernière phrase
     if current_words:
-        phrase_end = float(current_words[-1].get("end", 0.0))
-        phrase_start = float(current_words[0].get("start", phrase_start))
-        current_words[0]["start"] = round(float(current_words[0].get("start", phrase_start)), 3)
-        current_words[-1]["end"] = round(float(current_words[-1].get("end", phrase_end)), 3)
-
-        raw_text = " ".join(cw.get("word", "").strip() for cw in current_words)
-        cleaned = clean_text(raw_text, lang)
-        if cleaned and any(c.isalnum() for c in cleaned):
-            start_sec = round(phrase_start, 3)
-            end_sec = round(max(phrase_start + 0.15, phrase_end), 3)
-            if end_sec <= start_sec:
-                end_sec = round(start_sec + 0.20, 3)
-
-            phrase_words = [
-                {
-                    "word": cw.get("word", "").strip(),
-                    "start": round(float(cw.get("start", 0.0)), 3),
-                    "end": round(min(end_sec, float(cw.get("end", 0.0))), 3),
-                }
-                for cw in current_words
-                if cw.get("word", "").strip() and any(c.isalnum() for c in cw.get("word", ""))
-            ]
-            if phrase_words:
-                phrase_words = align_phrase_words_with_cleaned_text(phrase_words, cleaned)
-                phrase_words[-1]["end"] = min(phrase_words[-1]["end"], end_sec)
-            else:
-                tokens = [t for t in cleaned.split() if any(c.isalnum() for c in t)]
-                if tokens:
-                    dur = max(0.1, end_sec - start_sec)
-                    step = dur / len(tokens)
-                    for ti, tok in enumerate(tokens):
-                        phrase_words.append({
-                            "word": tok,
-                            "start": round(start_sec + ti * step, 3),
-                            "end": round(start_sec + (ti + 1) * step, 3),
-                        })
-
-            if phrase_words:
-                phrases.append({
-                    "start": start_sec,
-                    "end": end_sec,
-                    "text": cleaned,
-                    "words": phrase_words,
-                })
+        built = _build_phrase(current_words, phrase_start, float(current_words[-1].get("end", 0.0)), lang)
+        if built:
+            phrases.append(built)
 
     return phrases
 
@@ -1767,47 +2083,64 @@ def extract_advanced_vocal_profile(y, target_sr=16000, n_fft=512, hop_len=160, n
     ])
     vocal_vec_norm = vocal_vec / (np.linalg.norm(vocal_vec) + 1e-9)
 
-    # 4. Extraction pitch F0 (auxiliaire)
+    # 4. Extraction pitch F0, texture vocale (jitter, shimmer, HNR) & énergie RMS
     sos_pitch = signal.butter(4, [65, 450], btype="bandpass", fs=target_sr, output="sos")
     y_filt = signal.sosfilt(sos_pitch, y)
     min_lag = int(target_sr / 450)
     max_lag = int(target_sr / 65)
     pitches = []
+    hnr_vals = []
+    frame_peaks = []
     for i in range(0, len(y_filt) - int(target_sr * 0.03), int(target_sr * 0.015)):
         fr = y_filt[i:i + int(target_sr * 0.03)]
         corr = signal.correlate(fr, fr, mode="full")[len(fr) - 1:]
         if len(corr) > max_lag:
             pk = min_lag + int(np.argmax(corr[min_lag:max_lag]))
-            if corr[0] > 1e-5 and (corr[pk] / corr[0]) > 0.38:
-                f0 = target_sr / max(1.0, float(pk))
-                if 65 <= f0 <= 450:
-                    pitches.append(f0)
+            if corr[0] > 1e-5:
+                r_voicing = float(np.clip(corr[pk] / corr[0], 0.0, 0.995))
+                if r_voicing > 0.38:
+                    f0 = target_sr / max(1.0, float(pk))
+                    if 65 <= f0 <= 450:
+                        pitches.append(f0)
+                        hnr_vals.append(10.0 * np.log10(max(1e-4, r_voicing / (1.0 - r_voicing))))
+                        frame_peaks.append(float(np.max(np.abs(fr))))
     has_pitch = len(pitches) >= 3
     med_pitch = float(np.median(pitches)) if has_pitch else 0.0
+    pitch_iqr = float(np.percentile(pitches, 75) - np.percentile(pitches, 25)) if len(pitches) >= 4 else 0.0
+    jitter = float(np.mean(np.abs(np.diff(pitches))) / (med_pitch + 1e-6)) if len(pitches) >= 4 else 0.0
+    shimmer = float(np.mean(np.abs(np.diff(frame_peaks))) / (np.mean(frame_peaks) + 1e-6)) if len(frame_peaks) >= 4 else 0.0
+    hnr_db = float(np.median(hnr_vals)) if hnr_vals else 8.0
+    active_rms = float(np.sqrt(np.mean(frames ** 2))) if len(frames) > 0 else 0.0
 
     return {
         "timbre": vocal_vec_norm,
         "raw_mfcc": mfcc_raw_mean.astype(np.float32),
         "pitch": med_pitch,
+        "pitch_iqr": pitch_iqr,
         "has_pitch": has_pitch,
-        "pitch_semitones": (12.0 * np.log2(med_pitch / 65.0)) if has_pitch else 0.0
+        "pitch_semitones": (12.0 * np.log2(med_pitch / 65.0)) if has_pitch else 0.0,
+        "jitter": jitter,
+        "shimmer": shimmer,
+        "hnr_db": hnr_db,
+        "rms": active_rms,
+        "flatness": flatness,
     }
 
 
 
 # =========================================================================
-# DIARISATION VOCALE SUR PHRASES COMPLÈTES (PITCH F0 + MFCCs + CLUSTERING)
+# DIARISATION VOCALE SUR PHRASES COMPLÈTES (PITCH F0 + MFCCs + MÉMOIRE + CONTEXTE)
 # =========================================================================
 
 def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0) -> list:
     """
-    Attribue un locuteur distinct (SPEAKER_00, SPEAKER_01...) à chaque phrase
-    complète par analyse acoustique avancée :
-    - Hauteur fondamentale de la voix (Pitch F0 via corrélation croisée robuste 65-450 Hz)
-    - Empreinte spectrale active (MFCCs normalisés + centroïde + brillance sans biais de silence)
-    - Matrice de distance combinée (timbre cosinus + hauteur musicale sans pénaliser les phrases sourdes)
-    - Classification hiérarchique agglomérative (AHC) avec fusion des clusters acoustiquement proches
-    - Re-rattachement des répliques courtes/ambiguës au personnage le plus proche.
+    Attribue un locuteur distinct (SPEAKER_00, SPEAKER_01... / Personnage 1, Personnage 2...)
+    à chaque phrase complète par analyse acoustique et contextuelle avancée :
+    - Séparation des interruptions et dialogues simultanés au sein d'un segment
+    - Hauteur fondamentale de la voix (Pitch F0 médian + dynamique IQR)
+    - Empreinte spectrale et texture vocale (MFCCs + CMVN + formants + jitter/shimmer/HNR)
+    - Exploitation du contexte de scène (alternance Question/Réponse, prénoms prononcés)
+    - Mémoire de session des profils vocaux (VocalProfileMemory) et niveau de confiance (speaker_confidence)
     """
     if not phrases:
         return []
@@ -1815,6 +2148,8 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
     if num_speakers == 1 or len(phrases) < 2:
         for p in phrases:
             p["speaker"] = "SPEAKER_00"
+            p["character_label"] = "Personnage 1"
+            p["speaker_confidence"] = 0.95
         return phrases
 
     try:
@@ -1835,6 +2170,12 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
             audio_data = signal.resample(audio_data, num_samples).astype(np.float32)
             sr = target_sr
 
+        # Étape 0 : Isolation des répliques simultanées ou interrompues dans un même segment (Section 5)
+        phrases = oa.split_overlapping_and_interrupted_phrases(
+            phrases,
+            word_pitch_fn=lambda t0, t1: compute_segment_median_f0(audio_data, t0, t1, sr=sr),
+        )
+
         frame_len = int(target_sr * 0.030)  # 30 ms
         phrase_features = []
 
@@ -1846,7 +2187,18 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
                 y = np.pad(y, (0, frame_len - len(y)))
 
             prof = extract_advanced_vocal_profile(y, target_sr=target_sr)
-            prof["duration"] = p["end"] - p["start"]
+            dur = max(0.15, float(p["end"]) - float(p["start"]))
+            prof["duration"] = dur
+            syl = oa.ProsodyAndLabialAnalyzer.count_syllables(p.get("text", ""), lang=p.get("lang", "fr"))
+            prof["speech_rate"] = syl / dur
+            p["_acoustic_profile"] = {
+                "rms": prof["rms"],
+                "pitch": prof["pitch"],
+                "pitch_iqr": prof["pitch_iqr"],
+                "flatness": prof["flatness"],
+                "hnr_db": prof["hnr_db"],
+                "speech_rate": prof["speech_rate"],
+            }
             phrase_features.append(prof)
 
         n_p = len(phrases)
@@ -1860,7 +2212,12 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
             for idx_f, f in enumerate(phrase_features):
                 cmvn_v = cmvn_mfcc_mat[idx_f]
                 cmvn_v = cmvn_v / (np.linalg.norm(cmvn_v) + 1e-9)
-                combined = np.hstack([f["timbre"] * 1.4, cmvn_v * 1.6])
+                texture_v = np.array([
+                    min(1.0, f.get("jitter", 0.0) * 12.0),
+                    min(1.0, f.get("shimmer", 0.0) * 4.0),
+                    np.clip(f.get("hnr_db", 8.0) / 25.0, -0.5, 1.0),
+                ], dtype=np.float32)
+                combined = np.hstack([f["timbre"] * 1.4, cmvn_v * 1.6, texture_v * 0.45])
                 f["timbre"] = combined / (np.linalg.norm(combined) + 1e-9)
 
         dist_matrix = np.zeros((n_p, n_p), dtype=np.float32)
@@ -1876,6 +2233,16 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
                     dist = 0.68 * d_timbre + 0.32 * d_pitch
                 else:
                     dist = d_timbre
+
+                # Contrainte contextuelle (Section 6) : si deux phrases adjacentes sont issues d'une
+                # scission d'interruption ou d'un tour Question -> Réponse avec écart de hauteur vocale,
+                # on renforce légèrement leur répulsion mutuelle pour éviter la fusion des interlocuteurs
+                if j == i + 1:
+                    if phrases[i].get("force_speaker_change_after"):
+                        dist = min(1.0, dist + 0.22)
+                    elif str(phrases[i].get("text", "")).strip().endswith("?") and dist >= 0.14:
+                        dist = min(1.0, dist + 0.07)
+
                 dist_matrix[i, j] = dist
                 dist_matrix[j, i] = dist
 
@@ -1892,26 +2259,15 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
             best_score = -1.0
 
             if n_p >= 2:
-                max_k = min(5, max(2, n_p // 2))
+                max_k = min(8, max(2, n_p // 2))
                 for k in range(2, max_k + 1):
                     cl = AgglomerativeClustering(n_clusters=k, metric="precomputed", linkage="average")
                     lbls = list(cl.fit_predict(dist_matrix))
 
                     counts = [lbls.count(c) for c in set(lbls)]
                     min_cluster_size = min(counts)
-                    if min_cluster_size < 1 or (n_p >= 8 and min_cluster_size < 2 and (min_cluster_size / n_p) < 0.05):
+                    if min_cluster_size < 1 or (n_p >= 8 and min_cluster_size < 2 and (min_cluster_size / n_p) < 0.01):
                         continue
-                    # Un cluster composé d'une seule réplique brève (< 0.6s) est rejeté comme bruit
-                    bad_small = False
-                    for c in set(lbls):
-                        members = [idx for idx, l in enumerate(lbls) if l == c]
-                        tot_dur_c = sum(phrase_features[idx]["duration"] for idx in members)
-                        if len(members) < 2 and tot_dur_c < 0.6:
-                            bad_small = True
-                            break
-                    if bad_small:
-                        continue
-
                     centroids = []
                     for c in set(lbls):
                         c_idx = [idx for idx, l in enumerate(lbls) if l == c]
@@ -1930,18 +2286,33 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
                     except Exception:
                         sil = 0.0
 
-                    # Un partitionnement est valide dès lors que la silhouette est positive et bien détachée (>= 0.16)
-                    # et que les centroïdes ne sont pas superposés (> 0.035)
-                    if sil >= 0.16 and min_c_dist > 0.035:
+                    # Un partitionnement est valide dès lors que la silhouette est au-dessus du bruit (>= -0.05)
+                    # et que les centroïdes présentent une séparation minimale (> 0.012)
+                    if sil >= -0.05 and min_c_dist > 0.012:
                         combined_eval = sil + min_c_dist * 2.5
                         if combined_eval > best_score:
                             best_score = combined_eval
                             best_k = k
                             best_labels = lbls
 
+            if best_k <= 1 and n_p >= 4:
+                # Si le score silhouette n'a pas retenu k >= 2 mais que la dispersion acoustique
+                # (ex: écart-type du pitch F0 >= 18 Hz) révèle des timbres et hauteurs distincts,
+                # retenir un découpage naturel en 2 personnages pour éviter d'écraser les dialogues.
+                voiced_pitches = [feat["pitch"] for feat in phrase_features if feat["pitch"] > 60]
+                pitch_std = float(np.std(voiced_pitches)) if len(voiced_pitches) >= 4 else 0.0
+                if pitch_std >= 18.0:
+                    fallback_k = min(max_k, 2)
+                    cl_fb = AgglomerativeClustering(n_clusters=fallback_k, metric="precomputed", linkage="average")
+                    best_labels = list(cl_fb.fit_predict(dist_matrix))
+                    best_k = fallback_k
+                    print_info(f"Auto-détection vocale : {best_k} personnages identifiés par contraste de tessiture (F0 std={pitch_std:.1f} Hz).")
+
             if best_k <= 1:
                 for p in phrases:
                     p["speaker"] = "SPEAKER_00"
+                    p["character_label"] = "Personnage 1"
+                    p["speaker_confidence"] = 0.92
                 print_info("Auto-détection vocale : 1 personnage détecté.")
                 return phrases
 
@@ -1968,7 +2339,7 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
                         best_c = c
                 raw_labels[i] = best_c
 
-        # Réassignation chronologique (premier intervenant entendu = SPEAKER_00)
+        # Réassignation chronologique (premier intervenant entendu = SPEAKER_00 / Personnage 1)
         label_map = {}
         next_speaker_id = 0
         for lbl in raw_labels:
@@ -1976,10 +2347,50 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
                 label_map[lbl] = next_speaker_id
                 next_speaker_id += 1
 
+        # Mémoire des profils vocaux (Section 5) + Indices contextuels de noms (Section 6)
+        ctx_info = oa.ContextAndEmotionAnalyzer.extract_dialogue_context(phrases)
+        self_intros = ctx_info.get("self_intro_hints") or {}
+        vocatives = ctx_info.get("vocative_hints") or {}
+        vocal_memory = oa.VocalProfileMemory()
+
         for i, p in enumerate(phrases):
             spk_num = label_map.get(raw_labels[i], 0)
-            p["speaker"] = f"SPEAKER_{spk_num:02d}"
+            f_i = phrase_features[i]
+            name_hint = self_intros.get(i)
+            # Si la réplique précédente interpelle un nom ("Écoute, Sarah") et que le locuteur change
+            if not name_hint and i > 0 and (i - 1) in vocatives:
+                prev_spk = label_map.get(raw_labels[i - 1], 0)
+                if spk_num != prev_spk:
+                    name_hint = vocatives[i - 1]
+            vocal_memory.update_or_register_profile(
+                speaker_id=spk_num + 1,
+                emb=f_i["timbre"],
+                f0_hz=f_i["pitch"],
+                speech_rate=f_i["speech_rate"],
+                duration=f_i["duration"],
+                name_hint=name_hint,
+            )
 
+        for i, p in enumerate(phrases):
+            spk_num = label_map.get(raw_labels[i], 0)
+            f_i = phrase_features[i]
+            prof = vocal_memory.profiles.get(spk_num + 1)
+            sim = vocal_memory.compute_similarity(f_i["timbre"], f_i["pitch"], f_i["speech_rate"], prof) if prof else 0.80
+            # Calcul de la marge vis-à-vis du 2e locuteur le plus proche pour la confiance
+            other_sims = [
+                vocal_memory.compute_similarity(f_i["timbre"], f_i["pitch"], f_i["speech_rate"], o_prof)
+                for o_id, o_prof in vocal_memory.profiles.items()
+                if o_id != (spk_num + 1)
+            ]
+            best_other = max(other_sims) if other_sims else 0.45
+            margin = max(0.0, sim - best_other)
+            confidence = round(float(np.clip(0.62 * sim + 0.38 * min(1.0, 0.55 + margin * 2.2), 0.45, 0.99)), 2)
+
+            p["speaker"] = f"SPEAKER_{spk_num:02d}"
+            p["speaker_confidence"] = confidence
+            char_num = spk_num + 1
+            char_name = prof.get("name_hint") if (prof and confidence >= 0.65) else None
+            p["character_label"] = f"Personnage {char_num} ({char_name})" if char_name else f"Personnage {char_num}"
 
         return phrases
 
@@ -1988,10 +2399,88 @@ def diarize_clean_phrases(audio_path: str, phrases: list, num_speakers: int = 0)
         for p in phrases:
             if "speaker" not in p:
                 p["speaker"] = "SPEAKER_00"
+            p.setdefault("character_label", "Personnage 1")
+            p.setdefault("speaker_confidence", 0.75)
         return phrases
 
 
-def merge_consecutive_same_speaker_phrases(phrases: list, silence_intervals: list = None, max_gap: float = 0.15, max_duration: float = 6.5, max_words: int = 25) -> list:
+def clamp_phrase_duration_safeguard(phrase: dict, audio_data=None, sr: int = 16000, stage: str = "") -> dict:
+    """
+    Garde-fou global de durée par mot et par réplique :
+    1. Plafonne le dernier mot à sa durée syllabique maximale plausible (et recale acoustiquement sur la voix).
+    2. Si `durée > nb_syllabes_source * PHRASE_MAX_SYL_FACTOR_SEC + PHRASE_MAX_BASE_SLACK_SEC` (sans compter
+       les vraies pauses internes détectées), re-trimme acoustiquement la fin et journalise un warning.
+    """
+    if not phrase:
+        return phrase
+    p_words = phrase.get("words") or []
+    p_lang = "en" if phrase.get("source_text") else str(phrase.get("lang") or "en")
+
+    # 1. Garde-fou sur le dernier mot (et les mots internes étirés)
+    if p_words:
+        last_w = p_words[-1]
+        ws = float(last_w.get("start", phrase.get("start", 0.0)))
+        we = float(last_w.get("end", phrase.get("end", ws + 0.1)))
+        max_w_dur = max_plausible_word_duration(last_w.get("word", ""), str(last_w.get("lang") or p_lang))
+        if we - ws > max_w_dur:
+            if audio_data is not None and sr > 0:
+                we = trim_speech_end_acoustically(
+                    audio_data, ws, min(we, ws + max_w_dur * 1.35), sr=sr, max_expected_dur=max_w_dur
+                )
+            else:
+                we = round(ws + max_w_dur, 3)
+            last_w["end"] = round(max(ws + 0.08, min(we, ws + max_w_dur)), 3)
+
+    p_start = float(phrase.get("start", p_words[0]["start"] if p_words else 0.0))
+    p_end = float(phrase.get("end", p_words[-1]["end"] if p_words else p_start + 0.2))
+    if p_words:
+        p_end = min(p_end, float(p_words[-1]["end"]))
+    dur = p_end - p_start
+
+    # 2. Garde-fou global sur la réplique (basé sur les syllabes sources)
+    src_text = str(phrase.get("source_text") or phrase.get("text") or "").strip()
+    src_lang = "en" if phrase.get("source_text") else str(phrase.get("lang") or "en")
+    src_syl = max(1, oa.ProsodyAndLabialAnalyzer.count_syllables(src_text, "en" if src_lang == "en" else "fr"))
+
+    ref_words = phrase.get("source_words") or p_words
+    internal_pause_sum = 0.0
+    for k in range(len(ref_words) - 1):
+        w_cur = ref_words[k]
+        w_nxt = ref_words[k + 1]
+        cur_s = float(w_cur.get("start", 0.0))
+        cur_max = max_plausible_word_duration(w_cur.get("word", ""), src_lang)
+        cur_e = min(float(w_cur.get("end", cur_s)), cur_s + cur_max)
+        gap_k = float(w_nxt.get("start", cur_e)) - cur_e
+        if gap_k >= 0.18:
+            internal_pause_sum += gap_k
+
+    max_phrase_dur = round(src_syl * PHRASE_MAX_SYL_FACTOR_SEC + PHRASE_MAX_BASE_SLACK_SEC + internal_pause_sum, 3)
+    if dur > max_phrase_dur:
+        old_end = float(phrase.get("end", p_end))
+        if audio_data is not None and sr > 0:
+            new_end = trim_speech_end_acoustically(
+                audio_data, p_start, p_end, sr=sr, blank_thresh_sec=0.08, max_expected_dur=max_phrase_dur
+            )
+        else:
+            new_end = round(p_start + max_phrase_dur, 3)
+        new_end = round(max(p_start + MIN_PHRASE_DUR_SEC, min(p_end, new_end, p_start + max_phrase_dur)), 3)
+        print_info(
+            f"[Garde-fou durée{(' ' + stage) if stage else ''}] Réplique recalée « {phrase.get('text', '')} » : "
+            f"{p_start:.2f}s-{old_end:.2f}s ({old_end - p_start:.2f}s) -> {p_start:.2f}s-{new_end:.2f}s "
+            f"(max plausible={max_phrase_dur:.2f}s pour {src_syl} syll.)"
+        )
+        p_end = new_end
+
+    phrase["start"] = round(p_start, 3)
+    phrase["end"] = round(max(p_start + 0.15, p_end), 3)
+    if p_words:
+        p_words[-1]["end"] = round(min(float(p_words[-1]["end"]), phrase["end"]), 3)
+        if p_words[-1]["end"] <= float(p_words[-1]["start"]) + 0.04:
+            p_words[-1]["end"] = round(min(phrase["end"], float(p_words[-1]["start"]) + 0.08), 3)
+    return phrase
+
+
+def merge_consecutive_same_speaker_phrases(phrases: list, silence_intervals: list = None, max_gap: float = 0.15, max_duration: float = 6.5, max_words: int = 25, audio_data=None, sr: int = 16000) -> list:
     """
     Fusionne les micro-fragments immédiatement contigus appartenant au même locuteur :
     - Règle stricte OmeRyth : Si gap < 0.10s entre deux répliques du même locuteur,
@@ -2004,6 +2493,7 @@ def merge_consecutive_same_speaker_phrases(phrases: list, silence_intervals: lis
 
     merged = []
     for p in phrases:
+        clamp_phrase_duration_safeguard(p, audio_data=audio_data, sr=sr, stage="pré-fusion")
         if not merged:
             merged.append(p)
             continue
@@ -2013,7 +2503,7 @@ def merge_consecutive_same_speaker_phrases(phrases: list, silence_intervals: lis
         combined_dur = p["end"] - prev["start"]
         combined_words = len(prev.get("words", [])) + len(p.get("words", []))
 
-        same_speaker = (prev.get("speaker") == p.get("speaker"))
+        same_speaker = (prev.get("speaker") == p.get("speaker")) and (prev.get("lang", "fr") == p.get("lang", "fr"))
         prev_text = prev.get("text", "").strip()
         ends_with_strong_punct = any(prev_text.endswith(pt) for pt in [".", "!", "?", ":"]) and not prev_text.endswith("...")
 
@@ -2042,10 +2532,13 @@ def merge_consecutive_same_speaker_phrases(phrases: list, silence_intervals: lis
             prev["end"] = max(prev["end"], p["end"])
             prev["text"] = (prev["text"] + " " + p["text"]).strip()
             prev["words"] = prev.get("words", []) + p.get("words", [])
+            if prev.get("source_words") or p.get("source_words"):
+                prev["source_words"] = (prev.get("source_words") or []) + (p.get("source_words") or [])
+            clamp_phrase_duration_safeguard(prev, audio_data=audio_data, sr=sr, stage="fusion")
         else:
             # Phrases distinctes : garantir AU MOINS 0.10s de décalage
-            if same_speaker and prev["end"] > p["start"] - 0.10:
-                prev["end"] = max(prev["start"] + 0.15, p["start"] - 0.10)
+            if same_speaker and prev["end"] > p["start"] - MIN_PHRASE_GAP_SEC:
+                prev["end"] = max(prev["start"] + MIN_PHRASE_DUR_SEC, p["start"] - MIN_PHRASE_GAP_SEC)
                 if prev.get("words"):
                     prev["words"][-1]["end"] = min(prev["words"][-1]["end"], prev["end"])
             merged.append(p)
@@ -2055,11 +2548,13 @@ def merge_consecutive_same_speaker_phrases(phrases: list, silence_intervals: lis
 
 ORPHAN_CONNECTORS = {
     "et", "mais", "ou", "donc", "or", "ni", "car", "si", "que", "qui", "qu", "c", "d", "l", "j", "on",
-    "je", "tu", "il", "ils", "elle", "elles", "le", "la", "les", "un", "une", "des", "du", "de", "ce", "cet", "cette"
+    "je", "tu", "il", "ils", "elle", "elles", "le", "la", "les", "un", "une", "des", "du", "de", "ce", "cet", "cette",
+    "and", "but", "so", "if", "to", "the", "a", "an", "in", "on", "at", "of", "for", "with",
+    "i", "you", "he", "she", "it", "we", "they", "my", "your", "his", "her", "our", "their", "this", "that"
 }
 
 
-def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5) -> list:
+def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5, audio_data=None, sr: int = 16000) -> list:
     """
     Élimine les répliques orphelines (ex: 'Et' isolé de 0.16s entre deux pauses).
     Une réplique constituée d'un seul mot de liaison / connecteur / clitique est rattachée :
@@ -2097,6 +2592,7 @@ def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5) -> list:
                         prev_p["text"] += punct
                     prev_p["end"] = max(prev_p["end"], p["end"])
                     prev_p["words"] = prev_p.get("words", []) + p_words
+                    clamp_phrase_duration_safeguard(prev_p, audio_data=audio_data, sr=sr, stage="orphelin")
                     changed = True
                     i += 1
                     continue
@@ -2107,13 +2603,17 @@ def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5) -> list:
                     prev_p["text"] = f"{prev_text_raw}{clean_curr}"
                     prev_p["end"] = max(prev_p["end"], p["end"])
                     prev_p["words"] = prev_p.get("words", []) + p_words
+                    clamp_phrase_duration_safeguard(prev_p, audio_data=audio_data, sr=sr, stage="élision")
                     changed = True
                     i += 1
                     continue
 
             is_single_word = len(p_words) == 1
             w_single_norm = norm_word(p_words[0].get("word", "")) if len(p_words) == 1 else ""
-            is_clitic_single = (p_text in FRENCH_CLITICS or w_single_norm in FRENCH_CLITICS)
+            is_clitic_single = (
+                p_text in FRENCH_CLITICS or w_single_norm in FRENCH_CLITICS
+                or p_text in ol.EN_PROCLITICS or w_single_norm in ol.EN_PROCLITICS
+            )
             is_connector = p_text in ORPHAN_CONNECTORS or (w_single_norm in ORPHAN_CONNECTORS) or is_clitic_single
             is_short = (p["end"] - p["start"]) < 0.90 or is_clitic_single
 
@@ -2122,23 +2622,30 @@ def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5) -> list:
                 has_next = (i < len(phrases) - 1)
                 next_p = phrases[i + 1] if has_next else None
 
-                same_spk_prev = prev_p is not None and prev_p.get("speaker") == p.get("speaker")
-                same_spk_next = next_p is not None and next_p.get("speaker") == p.get("speaker")
+                same_spk_prev = (
+                    prev_p is not None
+                    and prev_p.get("speaker") == p.get("speaker")
+                    and prev_p.get("lang", "fr") == p.get("lang", "fr")
+                )
+                same_spk_next = (
+                    next_p is not None
+                    and next_p.get("speaker") == p.get("speaker")
+                    and next_p.get("lang", "fr") == p.get("lang", "fr")
+                )
 
                 gap_prev = (p["start"] - prev_p["end"]) if same_spk_prev else 999.0
                 gap_next = (next_p["start"] - p["end"]) if same_spk_next else 999.0
 
                 attach_to = None
-                # Un pronom clitique (je, tu, il, elle, on...) ou article (le, la, un...) s'attache TOUJOURS en avant vers son verbe/nom
-                if is_clitic_single and same_spk_next and (next_p["end"] - p["start"]) <= max_duration:
+                if is_clitic_single and same_spk_next and (next_p["end"] - p["start"]) <= max_duration and gap_next <= 0.60:
                     attach_to = "next"
-                elif is_clitic_single and same_spk_prev and (p["end"] - prev_p["start"]) <= max_duration:
+                elif is_clitic_single and same_spk_prev and (p["end"] - prev_p["start"]) <= max_duration and gap_prev <= 0.60:
                     attach_to = "prev"
                 else:
-                    if same_spk_prev and (p["end"] - prev_p["start"]) <= max_duration:
+                    if same_spk_prev and (p["end"] - prev_p["start"]) <= max_duration and gap_prev <= 0.60:
                         if not same_spk_next or gap_prev <= gap_next:
                             attach_to = "prev"
-                    if attach_to is None and same_spk_next:
+                    if attach_to is None and same_spk_next and gap_next <= 0.60:
                         if (next_p["end"] - p["start"]) <= max_duration:
                             attach_to = "next"
 
@@ -2152,6 +2659,11 @@ def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5) -> list:
                         prev_p["text"] = f"{prev_text} {word_clean}"
                     prev_p["end"] = p["end"]
                     prev_p["words"] = prev_p.get("words", []) + p_words
+                    if prev_p.get("source_text") and p.get("source_text"):
+                        prev_p["source_text"] = f"{prev_p['source_text']} {p['source_text']}".strip()
+                    if prev_p.get("source_words") or p.get("source_words"):
+                        prev_p["source_words"] = (prev_p.get("source_words") or []) + (p.get("source_words") or [])
+                    clamp_phrase_duration_safeguard(prev_p, audio_data=audio_data, sr=sr, stage="orphelin-prev")
                     changed = True
                     i += 1
                     continue
@@ -2161,6 +2673,11 @@ def resolve_orphan_phrases(phrases: list, max_duration: float = 6.5) -> list:
                     next_p["start"] = p["start"]
                     next_p["text"] = (word_clean + " " + next_p["text"]).strip()
                     next_p["words"] = p_words + next_p.get("words", [])
+                    if p.get("source_text") and next_p.get("source_text"):
+                        next_p["source_text"] = f"{p['source_text']} {next_p['source_text']}".strip()
+                    if p.get("source_words") or next_p.get("source_words"):
+                        next_p["source_words"] = (p.get("source_words") or []) + (next_p.get("source_words") or [])
+                    clamp_phrase_duration_safeguard(next_p, audio_data=audio_data, sr=sr, stage="orphelin-next")
                     changed = True
                     i += 1
                     continue
@@ -2181,6 +2698,11 @@ _KNOWN_HALLUCINATIONS = (
     "merci d'avoir regardé", "merci davoir regardé", "sous-titrage", "sous-titres", "sous titres",
     "abonnez-vous", "abonnez vous", "thanks for watching", "thank you for watching",
     "please subscribe", "subtitles by", "amara.org", "www.",
+    "like and subscribe", "transcribed by", "captions by", "translated by",
+    "thank you for listening", "see you in the next video",
+    "musique", "musiques", "dialogue anglais", "english dialogue",
+    "applaudissements", "applause", "naturel", "natural", "rires", "laughter",
+    "bruits", "ambient", "silence",
 )
 
 
@@ -2191,15 +2713,27 @@ INFORMAL_PROMPTS = {
 
 
 def is_known_hallucination(text: str) -> bool:
-    """Détecte les hallucinations typiques de Whisper (outros YouTube, écho du prompt...)."""
+    """
+    Détecte les hallucinations typiques de Whisper (outros YouTube, écho du prompt...)
+    sans jamais rejeter une vraie réplique contenant un mot commun (ex: « thank you »).
+    """
     t = (text or "").strip().lower()
     if not t:
         return True
-    if any(h in t for h in _KNOWN_HALLUCINATIONS):
-        return True
     norm_t = re.sub(r"[^\w]", "", t)
-    for pr in INFORMAL_PROMPTS.values():
+    if not norm_t:
+        return True
+    for h in _KNOWN_HALLUCINATIONS:
+        if h in t:
+            norm_h = re.sub(r"[^\w]", "", h)
+            # N'éliminer le segment que si l'hallucination représente l'essentiel du segment (>= 65%)
+            # ou s'il s'agit d'une URL/signature explicite (amara.org, www., subtitles by)
+            if h in ("amara.org", "www.", "subtitles by", "transcribed by", "captions by") or len(norm_h) >= 0.65 * len(norm_t):
+                print_info(f"[Filtre hallucination] Segment rejeté : « {text} » (motif={h})")
+                return True
+    for pr in list(INFORMAL_PROMPTS.values()) + list(ol.LANG_PROMPTS.values()):
         if norm_t == re.sub(r"[^\w]", "", pr.lower()):
+            print_info(f"[Filtre hallucination] Écho du prompt rejeté : « {text} »")
             return True
     return False
 
@@ -2230,10 +2764,11 @@ def prepare_whisper_audio(audio, sr: int):
     return np.clip(a, -1.0, 1.0).astype(np.float32), sr
 
 
-def sanitize_words(words: list) -> list:
+def sanitize_words(words: list, audio_data=None, sr: int = 16000) -> list:
     """
     Nettoie la liste de mots : ordre chronologique strict, durées valides, pas de mot vide,
-    sans tronquer arbitrairement la fin des mots courts avant la calibration acoustique.
+    et plafonne chaque mot à sa durée maximale syllabique plausible (`max_plausible_word_duration`)
+    avec recalage sur la dernière activité vocale réelle lorsque l'audio est disponible.
     """
     out = []
     for w in sorted(words, key=lambda x: (float(x["start"]), float(x["end"]))):
@@ -2244,8 +2779,16 @@ def sanitize_words(words: list) -> list:
         e = float(w["end"])
         if e <= s + 0.001:
             e = s + 0.08
-        if e - s > 2.5:
-            e = s + 2.5
+        w_lang = str(w.get("lang") or "en")
+        max_w_dur = max_plausible_word_duration(txt, w_lang)
+        if e - s > max_w_dur:
+            if audio_data is not None and sr > 0:
+                e = trim_speech_end_acoustically(
+                    audio_data, s, min(e, s + max_w_dur * 1.35), sr=sr, blank_thresh_sec=0.08, max_expected_dur=max_w_dur
+                )
+            else:
+                e = s + max_w_dur
+            e = min(e, s + max_w_dur)
         if out:
             prev = out[-1]
             if s < prev["end"]:
@@ -2259,15 +2802,19 @@ def sanitize_words(words: list) -> list:
             entry["prob"] = float(w["prob"])
         if "no_speech_prob" in w:
             entry["no_speech_prob"] = float(w["no_speech_prob"])
+        if "lang" in w:
+            entry["lang"] = w["lang"]
+        if "speaker" in w:
+            entry["speaker"] = w["speaker"]
         out.append(entry)
     return out
 
 
-def find_uncovered_speech_regions(audio, sr: int, words: list, min_len: float = 0.35, margin: float = 0.15) -> list:
+def find_uncovered_speech_regions(audio, sr: int, words: list, min_len: float = RECOVER_MIN_LEN_SEC, margin: float = 0.10) -> list:
     """
     Repère les zones nettement vocales (énergie proche de celle des mots déjà transcrits,
     spectre dominé par la bande de la voix 200-3400 Hz) où aucun mot n'a été transcrit :
-    rires parlés, interjections, mots déformés que le VAD a ignorés.
+    mots courts (« Yes. », « Hey! » >= 0.20s), rires parlés, interjections que le VAD a ignorés.
     """
     if audio is None or sr <= 0 or len(audio) < sr or not words:
         return []
@@ -2282,15 +2829,18 @@ def find_uncovered_speech_regions(audio, sr: int, words: list, min_len: float = 
 
     covered = np.zeros(n, dtype=bool)
     for w in words:
-        s = int(max(0.0, float(w["start"]) - margin) * sr / hop)
-        e = int((float(w["end"]) + margin) * sr / hop) + 1
+        ws = float(w["start"])
+        max_w_dur = max_plausible_word_duration(w.get("word", ""), str(w.get("lang") or "en"))
+        we = min(float(w["end"]), ws + max_w_dur)
+        s = int(max(0.0, ws - margin) * sr / hop)
+        e = int((we + margin) * sr / hop) + 1
         covered[max(0, s):min(n, e)] = True
     if not covered.any():
         return []
 
     ref = float(np.median(rms[covered]))   # niveau typique de la voix déjà transcrite
     floor = float(np.percentile(rms, 20))
-    thresh = max(0.018, floor * 3.2, 0.42 * ref)
+    thresh = max(0.014, floor * 2.8, 0.32 * ref)
     todo = (rms > thresh) & ~covered
 
     regions = []
@@ -2303,7 +2853,7 @@ def find_uncovered_speech_regions(audio, sr: int, words: list, min_len: float = 
             holes = 0
         elif start is not None:
             holes += 1
-            if holes > 6:
+            if holes > 4:
                 end = i - holes
                 if (end - start) * hop / sr >= min_len:
                     regions.append((start * hop / sr, (end + 1) * hop / sr))
@@ -2322,48 +2872,50 @@ def find_uncovered_speech_regions(audio, sr: int, words: list, min_len: float = 
         freqs = np.fft.rfftfreq(len(seg), 1.0 / sr)
         total = float(np.sum(spec)) + 1e-12
         voice = float(np.sum(spec[(freqs >= 200) & (freqs <= 3400)]))
-        if voice / total >= 0.38:
+        if voice / total >= 0.34:
             kept.append((r_s, r_e))
     return kept
 
 
-def recover_missed_speech(model, audio, sr: int, words: list, lang, lang_hint: str, beam: int) -> list:
+def recover_missed_speech(model, audio, sr: int, words: list, lang_resolver, beam: int) -> list:
     """
-    Seconde passe prudente (sans VAD) sur les zones vocales non transcrites.
+    Seconde passe prudente (sans VAD) sur les zones vocales non transcrites (dès 0.20s).
     Un résultat n'est gardé que s'il est court, confiant et pas une hallucination connue ni un 'eh' fantôme.
     """
     if sr != 16000:
         return []
-    regions = find_uncovered_speech_regions(audio, sr, words)
+    regions = find_uncovered_speech_regions(audio, sr, words, min_len=RECOVER_MIN_LEN_SEC)
     if not regions:
         return []
     new_words = []
     total = len(audio) / sr
-    for r_start, r_end in regions[:40]:
-        s = max(0.0, r_start - 0.18)
-        e = min(total, r_end + 0.18)
-        chunk = np.ascontiguousarray(audio[int(s * sr):int(e * sr)], dtype=np.float32)
-        if len(chunk) < int(0.3 * sr):
+    max_regions = max(60, int(total / 1.5))
+    for r_start, r_end in regions[:max_regions]:
+        s = max(0.0, r_start - 0.16)
+        e = min(total, r_end + 0.16)
+        chunk = ol.normalize_chunk_audio(audio[int(s * sr):int(e * sr)])
+        if len(chunk) < int(0.18 * sr):
             continue
+        zone_lang = lang_resolver(0.5 * (r_start + r_end))
         try:
-            init_p = "Dialogue en français, ponctuation naturelle." if (not lang or str(lang).lower().strip() in ("fr", "auto", "français", "francais")) else None
             segs, _info = model.transcribe(
-                chunk, language=lang, beam_size=beam, best_of=beam, word_timestamps=True,
+                chunk, language=zone_lang, beam_size=beam, best_of=beam, word_timestamps=True,
                 vad_filter=False, condition_on_previous_text=False,
-                initial_prompt=init_p,
+                initial_prompt=ol.prompt_for_lang(zone_lang),
                 no_speech_threshold=0.60, log_prob_threshold=-1.0, compression_ratio_threshold=2.4,
                 temperature=[0.0, 0.2],
             )
+            max_toks = max(10, int((e - s) * 6))
             for seg in segs:
                 seg_no_speech = float(getattr(seg, "no_speech_prob", 0.0))
                 seg_logprob = float(getattr(seg, "avg_logprob", 0.0))
-                if seg_no_speech > 0.60 or seg_logprob < -1.0:
+                if seg_no_speech > 0.65 or seg_logprob < -1.1:
                     continue
-                cleaned = clean_text(seg.text or "", lang_hint)
+                cleaned = clean_text(seg.text or "", zone_lang)
                 if not cleaned or is_known_hallucination(cleaned):
                     continue
                 toks = [t for t in cleaned.split() if any(c.isalnum() for c in t)]
-                if not toks or len(toks) > 6:
+                if not toks or len(toks) > max_toks:
                     continue
                 for w in (seg.words or []):
                     w_str = (w.word or "").strip()
@@ -2379,17 +2931,38 @@ def recover_missed_speech(model, audio, sr: int, words: list, lang, lang_hint: s
                     we = s + float(w.end if w.end is not None else seg.end)
                     if we <= ws + 0.001:
                         we = ws + 0.08
-                    if any(float(x["start"]) < we - 0.05 and float(x["end"]) > ws + 0.05 for x in words):
+                    max_w_dur = max_plausible_word_duration(w_str, zone_lang)
+                    if we - ws > max_w_dur:
+                        we = ws + max_w_dur
+
+                    # Ne pas rejeter un mot rattrapé s'il chevauche <= 50 ms un mot existant (recaler la borne)
+                    severe_overlap = False
+                    for x in words:
+                        xs = float(x["start"])
+                        xe = min(float(x["end"]), xs + max_plausible_word_duration(x.get("word", ""), str(x.get("lang") or zone_lang)))
+                        ov = min(we, xe) - max(ws, xs)
+                        if ov > 0.05:
+                            severe_overlap = True
+                            break
+                        elif ov > 0.0:
+                            if ws < xs:
+                                we = min(we, xs)
+                            else:
+                                ws = max(ws, xe)
+                    if severe_overlap or we - ws < 0.06:
                         continue
                     new_words.append({
                         "word": w_str,
-                        "start": ws,
-                        "end": we,
+                        "start": round(ws, 3),
+                        "end": round(we, 3),
                         "prob": w_prob,
                         "no_speech_prob": seg_no_speech,
+                        "lang": zone_lang,
                     })
         except Exception:
             continue
+    if new_words:
+        print_info(f"[Rattrapage vocal] {len(new_words)} mot(s) récupéré(s) dans les zones non couvertes.")
     return new_words
 
 
@@ -2399,6 +2972,12 @@ def build_transcribe_options(lang_param, beam: int) -> dict:
     - Décodage séquentiel complet (vad_filter=False, sans hallucination_silence_threshold destructif)
       afin de ne jamais amputer les attaques de phrases ni les répliques sur fond musical.
     - Alignement DTW unitaire (word_timestamps=True) avec ponctuation naturelle.
+    - AUCUNE pénalité de répétition ni interdiction de n-grammes : elles pénalisent « the », « to »,
+      « je », « de »... déjà prononcés dans la phrase et provoquaient des mots manquants/substitués.
+      Les vraies boucles d'hallucination restent contenues par compression_ratio_threshold, la cascade
+      de températures et la déduplication aval (deduplicate_adjacent_words).
+    - Amorce de style uniquement dans la langue réellement décodée (jamais de prompt français sur
+      de l'anglais ou en détection automatique : il pousse Whisper à traduire/déformer).
     """
     opts = dict(
         language=lang_param,
@@ -2411,14 +2990,319 @@ def build_transcribe_options(lang_param, beam: int) -> dict:
         no_speech_threshold=0.60,
         log_prob_threshold=-1.0,
         compression_ratio_threshold=2.4,
-        temperature=[0.0, 0.2],
-        repetition_penalty=1.15,
-        no_repeat_ngram_size=3,
-        hallucination_silence_threshold=2.0,
+        temperature=[0.0, 0.2, 0.4],
+        hallucination_silence_threshold=None,
     )
-    if not lang_param or lang_param.lower().strip() in ("fr", "auto", "français", "francais"):
-        opts["initial_prompt"] = "Dialogue en français, ponctuation naturelle."
+    prompt = ol.prompt_for_lang(lang_param)
+    if prompt:
+        opts["initial_prompt"] = prompt
     return opts
+
+
+def process_whisper_segment(segment, seg_lang: str, offset: float, audio_data, audio_sr: int) -> list:
+    """
+    Convertit un segment faster-whisper en mots horodatés nettoyés (échelle de temps globale) :
+    nettoyage du texte, rejet des hallucinations/fuites de prompt, conversion des onomatopées en
+    (BO)/(BF), repli de découpage si Whisper n'a fourni aucun mot, étiquetage de langue.
+    `offset` = début (s) du bloc audio décodé dans le fichier complet.
+    """
+    seg_text = (segment.text or "").strip()
+    if not seg_text or not any(c.isalnum() for c in seg_text):
+        return []
+    seg_no_speech_p = float(getattr(segment, "no_speech_prob", 0.0))
+    cleaned_seg = clean_text(seg_text, seg_lang)
+    if not cleaned_seg or not any(c.isalnum() for c in cleaned_seg):
+        return []
+    norm_seg = re.sub(r"[^\w]", "", cleaned_seg).lower()
+    if norm_seg in _PROMPT_LEAK_WORDS or norm_seg == "transcription" or "amaraorg" in norm_seg:
+        print_info(f"[Filtre segment] Fuite de prompt rejetée : « {cleaned_seg} »")
+        return []
+    if is_known_hallucination(cleaned_seg):
+        return []
+
+    seg_start = float(segment.start) + offset
+    seg_end = float(segment.end) + offset
+    seg_words = []
+    for w in (segment.words or []):
+        w_str = (w.word or "").strip()
+        w_str = _OPEN_MOUTH_ANNOTATION_RE.sub("(BO)", w_str)
+        w_str = _CLOSED_MOUTH_ANNOTATION_RE.sub("(BF)", w_str)
+        w_str = _CLOSED_MOUTH_TOKEN_RE.sub("(BF)", w_str)
+        w_str = _OPEN_MOUTH_TOKEN_RE.sub("(BO)", w_str)
+        if w_str and not any(c.isalnum() for c in w_str):
+            if seg_words and re.fullmatch(r"[?!.…,;:]+", w_str):
+                seg_words[-1]["word"] = seg_words[-1]["word"].rstrip(",;:") + w_str
+            continue
+        if not w_str:
+            continue
+        clean_w = re.sub(r"[^\w]", "", w_str).lower()
+        if clean_w in _PROMPT_LEAK_WORDS or clean_w in ("transcription", "transcriptionfidele"):
+            continue
+        seg_words.append({
+            "word": w_str,
+            "start": (float(w.start) + offset) if w.start is not None else seg_start,
+            "end": (float(w.end) + offset) if w.end is not None else seg_end,
+            "prob": float(getattr(w, "probability", 0.85)),
+            "no_speech_prob": seg_no_speech_p,
+            "lang": seg_lang,
+        })
+
+    if not seg_words:
+        toks = [t for t in cleaned_seg.split() if any(c.isalnum() for c in t)]
+        if toks:
+            step = max(0.1, seg_end - seg_start) / len(toks)
+            for i, tok in enumerate(toks):
+                seg_words.append({
+                    "word": tok,
+                    "start": seg_start + i * step,
+                    "end": seg_start + (i + 1) * step,
+                    "prob": 0.75,
+                    "no_speech_prob": seg_no_speech_p,
+                    "lang": seg_lang,
+                })
+    if not seg_words:
+        return []
+
+    seg_words = sanitize_words(merge_split_french_words(seg_words), audio_data=audio_data, sr=audio_sr)
+    if audio_data is not None and audio_sr > 0:
+        seg_words = filter_hallucinated_and_classify_emotional_words(seg_words, audio_data, sr=audio_sr)
+    return seg_words
+
+
+def translate_phrases_inplace(phrases: list, translator, audio_data=None, sr: int = 16000) -> int:
+    """
+    Traduit et adapte en français pour le doublage les répliques anglaises (phrase["lang"] == "en")
+    en générant les 4 versions d'adaptation (Fidèle, Adaptée Doublage, Synchronisation, Courte),
+    les scores des 7 critères et le contrôle qualité (10 vérifications), puis recale les mots
+    sur la trajectoire temporelle de la voix d'origine.
+    Le texte source est conservé dans phrase["source_text"] et les mots sources anglais
+    calibrés dans phrase["source_words"].
+    Retourne le nombre de répliques traduites.
+    """
+    if translator is None or not phrases:
+        return 0
+    idx = [i for i, p in enumerate(phrases) if p.get("lang") == "en" and not p.get("translated")]
+    if not idx:
+        return 0
+
+    ctx_info = oa.ContextAndEmotionAnalyzer.extract_dialogue_context(phrases)
+    prefer_vous = bool(ctx_info.get("prefer_vous", False))
+    rms_vals = [float(p.get("_acoustic_profile", {}).get("rms", 0.0)) for p in phrases if p.get("_acoustic_profile")]
+    scene_rms_med = float(np.median([r for r in rms_vals if r > 1e-5])) if any(r > 1e-5 for r in rms_vals) else 0.03
+
+    # Profilage de genre par locuteur basé sur la fréquence fondamentale (F0 pitch médian)
+    speaker_pitches = {}
+    for p in phrases:
+        spk = p.get("speaker") or "SPEAKER_00"
+        pitch = float(p.get("_acoustic_profile", {}).get("pitch", 0.0))
+        if pitch > 60:
+            speaker_pitches.setdefault(spk, []).append(pitch)
+
+    speaker_genders = {}
+    for spk, plist in speaker_pitches.items():
+        med_pitch = float(np.median(plist))
+        speaker_genders[spk] = "M" if med_pitch < 165 else "F"
+
+    src_texts = [phrases[i]["text"] for i in idx]
+    if hasattr(translator, "translate_candidates_many"):
+        cand_lists = translator.translate_candidates_many(src_texts, num_hypotheses=4)
+    else:
+        single_outs = translator.translate_many(src_texts)
+        cand_lists = [[s] if s else [] for s in single_outs]
+
+    engine = oa.DubbingAdaptationEngine()
+    done = 0
+    for i, raw_cands in zip(idx, cand_lists):
+        if not raw_cands:
+            continue
+        try:
+            cleaned_cands = []
+            for rc in raw_cands:
+                c_fr = finalize_phrase_text(clean_text(rc, "fr"))
+                if c_fr and c_fr not in cleaned_cands:
+                    cleaned_cands.append(c_fr)
+            if not cleaned_cands:
+                continue
+
+            p = phrases[i]
+            clamp_phrase_duration_safeguard(p, audio_data=audio_data, sr=sr, stage="avant-traduction")
+            src_en = p["text"]
+            dur = max(0.15, float(p.get("end", 0.0)) - float(p.get("start", 0.0)))
+            ac = p.get("_acoustic_profile") or {}
+            emo_info = oa.ContextAndEmotionAnalyzer.detect_emotion_and_register(
+                text=cleaned_cands[0],
+                src_text=src_en,
+                words=p.get("words"),
+                audio_rms=float(ac.get("rms", 0.0)),
+                f0_median=float(ac.get("pitch", 0.0)),
+                f0_iqr=float(ac.get("pitch_iqr", 0.0)),
+                spectral_flatness=float(ac.get("flatness", 0.0)),
+                hnr_db=float(ac.get("hnr_db", 10.0)),
+                scene_rms_median=scene_rms_med,
+            )
+            emotion = emo_info["emotion"]
+            register = emo_info["register"]
+
+            spk_code = p.get("speaker") or "SPEAKER_00"
+            spk_gender = speaker_genders.get(spk_code, "M")
+            adapt_res = engine.generate_adaptations_for_segment(
+                src_text=src_en,
+                neural_candidates=cleaned_cands,
+                duration=dur,
+                emotion=emotion,
+                register=register,
+                prefer_vous=prefer_vous,
+                source_lang="en",
+                speaker_gender=spk_gender,
+            )
+            chosen_fr = finalize_phrase_text(adapt_res["selected_text"])
+            tokens = ol.split_tokens(chosen_fr)
+            if not chosen_fr or not tokens:
+                continue
+
+            src_words_snapshot = [dict(w) for w in p.get("words", [])]
+            retimed_words, pause_boundaries = ol.retime_words(src_words_snapshot, tokens, return_groups=True)
+
+            p["source_text"] = src_en
+            p["source_words"] = src_words_snapshot
+            p["source_pause_boundaries"] = pause_boundaries
+            p["text"] = chosen_fr
+            p["words"] = retimed_words
+            if p["words"]:
+                p["words"][-1]["word"] = re.sub(r"[,;]+$", "", p["words"][-1]["word"]).strip() or p["words"][-1]["word"]
+                p["end"] = round(max(float(p["start"]) + 0.15, float(p["words"][-1]["end"])), 3)
+            p["lang"] = "fr"
+            p["translated"] = True
+            p["emotion"] = emotion
+            p["register"] = register
+            p["adaptation_bundle"] = adapt_res
+            clamp_phrase_duration_safeguard(p, audio_data=audio_data, sr=sr, stage="après-traduction")
+            done += 1
+        except Exception as e_ph:
+            print_info(f"Avertissement adaptation réplique {i} ({e_ph}) : réplique conservée.")
+    return done
+
+
+def transcribe_chunked(mdl, audio_data, audio_sr: int, silence_intervals: list, fixed_lang, allowed,
+                       beam: int, translator=None, ensure_translator=None) -> tuple:
+    """
+    Moteur de transcription par blocs de parole (remplace le décodage « fichier entier ») :
+      1. zones de parole (Silero VAD + îlots vocaux 180-3600 Hz) -> unités ;
+      2. langue : imposée (avec garde-fou bilingue automatique), ou identifiée par unité (FR/EN ou libre) puis lissée ;
+      3. blocs de même langue (< 26 s) normalisés localement et décodés séparément dans LEUR langue ;
+      4. mots recalés sur la parole réelle (plus de mots étirés dans les silences) ;
+      5. passe de rattrapage sur les zones vocales non transcrites.
+    Retourne (mots, langue_dominante, nb_segments_live, stats_langues).
+    """
+    total = len(audio_data) / float(audio_sr)
+    core, padded = ol.detect_speech_regions(audio_data, audio_sr, silence_intervals)
+    if not padded:
+        return [], (fixed_lang or "fr"), 0, {}
+
+    last_pct = [12]
+
+    def _lid_progress(i, n):
+        pct = 12 + int(16 * i / max(1, n))
+        if pct > last_pct[0]:
+            last_pct[0] = pct
+            print_progress(pct, 100, f"Identification des langues ({i}/{n})...")
+
+    chunks = ol.resolve_chunks_for_audio(
+        mdl, audio_data, audio_sr, padded, fixed_lang, allowed,
+        on_progress=(_lid_progress if not fixed_lang else None), log=print_info
+    )
+
+    lang_time = {}
+    for cs, ce, cl, _ in chunks:
+        lang_time[cl] = lang_time.get(cl, 0.0) + (ce - cs)
+    dominant = max(lang_time, key=lang_time.get) if lang_time else (fixed_lang or "fr")
+    if len(lang_time) > 1 or not fixed_lang:
+        tot_t = sum(lang_time.values()) or 1.0
+        print_info("Langues détectées : " + " / ".join(
+            f"{k.upper()} {100.0 * v / tot_t:.0f}%" for k, v in sorted(lang_time.items(), key=lambda kv: -kv[1])))
+
+    if "en" in lang_time and translator is None and ensure_translator is not None:
+        translator = ensure_translator()
+
+    def _decode(clip, lang):
+        segs = list(mdl.transcribe(clip, **build_transcribe_options(lang, beam))[0])
+        dur = sum(max(0.01, s.end - s.start) for s in segs)
+        score = (sum(float(getattr(s, "avg_logprob", -1.0)) * max(0.01, s.end - s.start) for s in segs) / dur) if segs else -9.0
+        return segs, score
+
+    collected, seg_counter = [], 0
+    ok_chunks, failed_chunks = 0, 0
+    n_chunks = len(chunks)
+    for ci, (cs, ce, c_lang, c_weak) in enumerate(chunks):
+        a0 = max(0.0, cs - 0.16)
+        a1 = min(total, ce + 0.16)
+        clip = ol.normalize_chunk_audio(audio_data[int(a0 * audio_sr):int(a1 * audio_sr)])
+        if len(clip) < int(0.2 * audio_sr):
+            continue
+        pct = 30 + int(55 * (ci + 1) / n_chunks)
+        print_progress(min(85, pct), 100, f"Transcription en cours ({format_timecode(min(total, ce))[:8]} / {format_timecode(total)[:8]})...")
+        try:
+            segs, score = _decode(clip, c_lang)
+            # Passage ambigu : on décode aussi dans l'autre langue et on garde la plus plausible
+            if c_weak and allowed and len(allowed) > 1:
+                alt = next((l for l in allowed if l != c_lang), None)
+                if alt:
+                    alt_segs, alt_score = _decode(clip, alt)
+                    if alt_score > score + 0.10:
+                        segs, c_lang = alt_segs, alt
+                        if c_lang == "en" and translator is None and ensure_translator is not None:
+                            translator = ensure_translator()
+            ok_chunks += 1
+        except Exception as e:
+            failed_chunks += 1
+            # Erreur systématique (ex: CUDA/cuDNN défaillant) : on remonte pour laisser le repli CPU agir
+            if ok_chunks == 0 and failed_chunks >= 2:
+                raise
+            print_info(f"Bloc {ci + 1}/{n_chunks} ignoré ({e})")
+            continue
+
+        for segment in segs:
+            seg_words = process_whisper_segment(segment, c_lang, a0, audio_data, audio_sr)
+            if not seg_words:
+                continue
+            collected.extend(seg_words)
+            live_words = refine_word_boundaries_acoustically([dict(x) for x in seg_words], audio_data, sr=audio_sr)
+            live_phrases = segment_words_into_clean_phrases(
+                live_words, silence_intervals=silence_intervals, pause_threshold=0.45,
+                lang=c_lang, audio_data=audio_data, sr=audio_sr)
+            translate_phrases_inplace(live_phrases, translator)
+            for lp in live_phrases:
+                seg_counter += 1
+                print_live_segment({
+                    "id": seg_counter, "speaker": "SPEAKER_00",
+                    "start": lp["start"], "end": lp["end"],
+                    "text": lp["text"], "words": lp.get("words", []),
+                })
+
+    # Rattrapage des zones vocales ignorées (langue = celle du bloc le plus proche)
+    mids = [0.5 * (c[0] + c[1]) for c in chunks]
+
+    def _lang_at(t):
+        if not chunks:
+            return fixed_lang or "fr"
+        return chunks[min(range(len(mids)), key=lambda k: abs(mids[k] - t))][2]
+
+    try:
+        print_progress(86, 100, "Rattrapage des passages non transcrits...")
+        collected_sorted = sorted(collected, key=lambda x: x["start"])
+        extra = recover_missed_speech(mdl, audio_data, audio_sr, collected_sorted, _lang_at, beam)
+        if extra:
+            collected.extend(extra)
+    except Exception:
+        pass
+
+    collected = sanitize_words(collected, audio_data=audio_data, sr=audio_sr)
+    collected = ol.snap_words_to_speech(collected, core)
+    collected = deduplicate_adjacent_words(collected)
+    collected = sanitize_words(merge_split_french_words(collected), audio_data=audio_data, sr=audio_sr)
+    collected = filter_hallucinated_and_classify_emotional_words(collected, audio_data, sr=audio_sr)
+    collected = refine_word_boundaries_acoustically(collected, audio_data, sr=audio_sr)
+    return collected, dominant, seg_counter, lang_time
 
 
 def finalize_phrase_text(text: str) -> str:
@@ -2430,7 +3314,8 @@ def tighten_phrase_boundaries_acoustically(p_start: float, p_end: float, p_words
                                            silence_intervals: list = None,
                                            audio_data=None, sr: int = 16000,
                                            prev_end_sec: float = 0.0,
-                                           next_start_sec: float = None) -> tuple:
+                                           next_start_sec: float = None,
+                                           max_expected_dur: float = None) -> tuple:
     """
     Synchronise les bornes de la réplique (p_start, p_end) sur l'enveloppe acoustique
     réelle de la voix (attaque et extinction vocales) et les bornes calibrées des mots,
@@ -2441,40 +3326,38 @@ def tighten_phrase_boundaries_acoustically(p_start: float, p_end: float, p_words
 
     raw_start = max(0.0, float(p_words[0]["start"]))
     last_start = float(p_words[-1]["start"])
-    raw_end = max(raw_start + 0.15, last_start + 0.08, float(p_words[-1]["end"]))
+    raw_end = max(raw_start + MIN_PHRASE_DUR_SEC, last_start + 0.08, float(p_words[-1]["end"]))
 
     # 1. Calage acoustique fin sur l'attaque vocale (début de parole) et l'extinction vocale (fin de parole)
     if audio_data is not None and len(audio_data) > 0 and sr > 0:
         max_la = min(0.22, max(0.04, (raw_end - raw_start) * 0.40))
         refined_start = detect_vocal_onset(
             audio_data, raw_start, prev_end_sec=prev_end_sec, sr=sr,
-            max_lookback=0.14, max_lookahead=max_la
+            max_lookback=0.08, max_lookahead=max_la
         )
         first_word_end = float(p_words[0].get("end", raw_end))
         if refined_start < first_word_end - 0.05:
             raw_start = refined_start
 
         trimmed_end = trim_speech_end_acoustically(
-            audio_data, raw_start, raw_end, sr=sr, blank_thresh_sec=0.10
+            audio_data, raw_start, raw_end, sr=sr, blank_thresh_sec=0.10, max_expected_dur=max_expected_dur
         )
-        raw_end = max(raw_start + 0.15, last_start + 0.06, trimmed_end)
+        raw_end = max(raw_start + MIN_PHRASE_DUR_SEC, last_start + 0.06, trimmed_end)
 
     # 2. Respect des intervalles de silence franc détectés en bordure de phrase
     if silence_intervals:
         for s_s, s_e in silence_intervals:
-            # Si le début de la phrase tombe en plein milieu d'un silence franc, avancer jusqu'à la sortie du silence
             if s_s <= raw_start + 0.02 and s_e > raw_start + 0.03 and s_e < raw_end - 0.12:
                 raw_start = max(raw_start, s_e - 0.01)
-            # Si la fin de la phrase déborde dans un silence franc, rabattre sur le début du silence
             if s_s > raw_start + 0.12 and s_s < raw_end - 0.02 and s_e >= raw_end - 0.02:
-                raw_end = max(raw_start + 0.15, last_start + 0.06, min(raw_end, s_s + 0.02))
+                raw_end = max(raw_start + MIN_PHRASE_DUR_SEC, last_start + 0.06, min(raw_end, s_s + 0.02))
 
     p_start = round(max(0.0, raw_start), 3)
-    p_end = round(max(p_start + 0.15, last_start + 0.08, raw_end), 3)
+    p_end = round(max(p_start + MIN_PHRASE_DUR_SEC, last_start + 0.08, raw_end), 3)
 
     if next_start_sec is not None and next_start_sec < 900000.0:
-        if p_end > next_start_sec - 0.06:
-            p_end = max(p_start + 0.15, round(next_start_sec - 0.06, 3))
+        if p_end > next_start_sec - MIN_PHRASE_GAP_SEC:
+            p_end = max(p_start + MIN_PHRASE_DUR_SEC, round(next_start_sec - MIN_PHRASE_GAP_SEC, 3))
 
     p_words[0]["start"] = p_start
     p_words[-1]["end"] = round(min(float(p_words[-1]["end"]), p_end), 3)
@@ -2482,6 +3365,83 @@ def tighten_phrase_boundaries_acoustically(p_start: float, p_end: float, p_words
         p_words[-1]["end"] = round(min(p_end, p_words[-1]["start"] + 0.08), 3)
 
     return p_start, p_end
+
+
+def snap_segments_to_tenth_grid(segments: list) -> list:
+    """
+    Arrondit en toute fin de pipeline (règle absolue 0.1 s half-up via `snap_tenth`) :
+    - `start`, `end`, `duration` de chaque réplique ;
+    - chaque séparateur `INNER` ;
+    - résout tout conflit de chevauchement par pas de 0.1 s (écart min = 0.1 s entre répliques,
+      durée min = 0.2 s par réplique) ;
+    - garantit `start < inner_1 < ... < inner_n < end` avec >= 0.1 s des bornes START/END
+      et >= 0.3 s entre deux INNER traduits (>= 0.1 s en natif).
+    """
+    if not segments:
+        return segments
+
+    def _filter_seps_on_grid(seps, s_val, e_val, text_val, is_translated):
+        if not seps or (e_val - s_val) <= 1.0:
+            return []
+        min_inner_step = INNER_MIN_INTERVAL_SEC if is_translated else MIN_PHRASE_GAP_SEC
+        kept = []
+        for sep in seps:
+            t_sep = snap_tenth(float(sep.get("time", 0.0)))
+            s_idx = int(sep.get("split_index", 0))
+            if t_sep < snap_tenth(s_val + MIN_PHRASE_GAP_SEC) or t_sep > snap_tenth(e_val - MIN_PHRASE_GAP_SEC):
+                continue
+            if text_val and is_translated and not _is_valid_french_split_index(text_val, s_idx, allow_emphatic_pause=True):
+                continue
+            if kept:
+                if t_sep < snap_tenth(kept[-1]["time"] + min_inner_step) or s_idx <= kept[-1]["split_index"]:
+                    continue
+            kept.append({"time": t_sep, "split_index": s_idx})
+        return kept
+
+    for idx, seg in enumerate(segments):
+        s = max(0.0, snap_tenth(float(seg.get("start", 0.0))))
+        e = snap_tenth(float(seg.get("end", s + MIN_PHRASE_DUR_SEC)))
+        if e < snap_tenth(s + MIN_PHRASE_DUR_SEC):
+            e = snap_tenth(s + MIN_PHRASE_DUR_SEC)
+
+        if idx > 0:
+            prev = segments[idx - 1]
+            # Écart minimal de 0.1 s sur la grille 0.1 s (en reculant d'abord la fin de la réplique précédente)
+            max_prev_end = snap_tenth(s - MIN_PHRASE_GAP_SEC)
+            if prev["end"] > max_prev_end:
+                min_prev_end = snap_tenth(prev["start"] + MIN_PHRASE_DUR_SEC)
+                if max_prev_end >= min_prev_end:
+                    prev["end"] = max_prev_end
+                else:
+                    prev["end"] = min_prev_end
+                    s = snap_tenth(prev["end"] + MIN_PHRASE_GAP_SEC)
+                    if e < snap_tenth(s + MIN_PHRASE_DUR_SEC):
+                        e = snap_tenth(s + MIN_PHRASE_DUR_SEC)
+                prev["duration"] = snap_tenth(max(MIN_PHRASE_DUR_SEC, prev["end"] - prev["start"]))
+                prev["end_timecode"] = format_timecode(prev["end"])
+                if prev.get("words"):
+                    prev["words"][-1]["end"] = min(prev["words"][-1]["end"], prev["end"])
+                prev["separators"] = _filter_seps_on_grid(
+                    prev.get("separators", []), prev["start"], prev["end"],
+                    prev.get("text", ""), bool(prev.get("source_text") or prev.get("translated"))
+                )
+
+        seg["start"] = s
+        seg["end"] = e
+        seg["duration"] = snap_tenth(max(MIN_PHRASE_DUR_SEC, e - s))
+        seg["start_timecode"] = format_timecode(s)
+        seg["end_timecode"] = format_timecode(e)
+        if seg.get("words"):
+            seg["words"][0]["start"] = s
+            seg["words"][-1]["end"] = min(e, snap_tenth(float(seg["words"][-1]["end"])))
+            if seg["words"][-1]["end"] <= float(seg["words"][-1]["start"]):
+                seg["words"][-1]["end"] = e
+        is_trans = bool(seg.get("source_text") or seg.get("translated"))
+        seg["separators"] = _filter_seps_on_grid(
+            seg.get("separators", []), s, e, seg.get("text", ""), is_trans
+        )
+
+    return segments
 
 
 def transcribe_with_gladia(audio_path: str, api_key: str, lang_param: str, num_speakers: int, total_duration: float = 0.0) -> tuple:
@@ -2533,18 +3493,33 @@ def transcribe_with_gladia(audio_path: str, api_key: str, lang_param: str, num_s
     print_progress(25, 100, "Initialisation de la transcription Gladia (IA Solaria)...")
     payload = {
         "audio_url": audio_url,
+        "model": "solaria-1",
         "diarization": True,
         "sentences": True,
     }
     if num_speakers > 0:
         payload["diarization_config"] = {
-            "min_speakers": num_speakers,
-            "max_speakers": num_speakers
+            "number_of_speakers": num_speakers
         }
-    if lang_param and lang_param.lower() not in ("auto", ""):
-        payload["language"] = lang_param.lower()
+
+    # Configuration des langues conforme Gladia API v2 (language_config)
+    lang_clean = (lang_param or "").strip().lower()
+    if "+" in lang_clean:
+        langs = [l.strip().lower() for l in lang_clean.split("+") if l.strip()]
+        payload["language_config"] = {
+            "languages": langs,
+            "code_switching": True
+        }
+    elif lang_clean and lang_clean not in ("auto", "libre", ""):
+        payload["language_config"] = {
+            "languages": [lang_clean],
+            "code_switching": False
+        }
     else:
-        payload["language_behaviour"] = "automatic single language"
+        payload["language_config"] = {
+            "languages": [],
+            "code_switching": True
+        }
 
     job_req = urllib.request.Request("https://api.gladia.io/v2/pre-recorded",
                                      data=json.dumps(payload).encode("utf-8"),
@@ -2552,11 +3527,27 @@ def transcribe_with_gladia(audio_path: str, api_key: str, lang_param: str, num_s
                                          "x-gladia-key": clean_key,
                                          "Content-Type": "application/json"
                                      })
-    try:
-        with urllib.request.urlopen(job_req, timeout=30) as resp2:
-            job_res = json.loads(resp2.read().decode("utf-8"))
-    except Exception as e_job:
-        raise RuntimeError(f"Échec d'initialisation du job Gladia : {e_job}")
+    job_res = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(job_req, timeout=30) as resp2:
+                job_res = json.loads(resp2.read().decode("utf-8"))
+                break
+        except urllib.error.HTTPError as e_job:
+            err_body = ""
+            try:
+                err_body = e_job.read().decode("utf-8")
+            except Exception:
+                pass
+            if attempt < 3 and ("Failed to fetch audio" in err_body or "not ready" in err_body.lower() or e_job.code == 400):
+                time.sleep(2.0)
+                continue
+            raise RuntimeError(f"Échec d'initialisation du job Gladia ({e_job}) : {err_body}")
+        except Exception as e_job:
+            if attempt < 3:
+                time.sleep(2.0)
+                continue
+            raise RuntimeError(f"Échec d'initialisation du job Gladia : {e_job}")
 
     result_url = job_res.get("result_url")
     if not result_url:
@@ -2614,23 +3605,27 @@ def transcribe_with_gladia(audio_path: str, api_key: str, lang_param: str, num_s
             spk_label = str(spk or "SPEAKER_00")
 
         utt_words = utt.get("words", [])
+        utt_lang = str(utt.get("language") or det_lang or "fr")[:2].lower()
         raw_u_text = utt.get("text") or utt.get("sentence") or ""
-        u_text = clean_text(raw_u_text, det_lang)
+        u_text = clean_text(raw_u_text, utt_lang)
 
         live_seg_words = []
         for w in utt_words:
             w_str = (w.get("word") or "").strip()
             if not w_str or not any(c.isalnum() for c in w_str):
                 continue
-            w_start = round(float(w.get("start", 0.0)), 3)
-            w_end = round(float(w.get("end", w_start + 0.08)), 3)
+            w_s_raw = w.get("start") if w.get("start") is not None else w.get("time_begin", 0.0)
+            w_e_raw = w.get("end") if w.get("end") is not None else w.get("time_end", float(w_s_raw) + 0.08)
+            w_start = round(float(w_s_raw), 3)
+            w_end = round(float(w_e_raw), 3)
             w_prob = round(float(w.get("confidence", 0.95)), 2)
             w_dict = {
                 "word": w_str,
                 "start": w_start,
                 "end": max(w_start + 0.04, w_end),
                 "prob": w_prob,
-                "speaker": spk_label
+                "speaker": spk_label,
+                "lang": str(w.get("language") or utt_lang)[:2].lower()
             }
             collected_words.append(w_dict)
             live_seg_words.append(w_dict)
@@ -2648,7 +3643,8 @@ def transcribe_with_gladia(audio_path: str, api_key: str, lang_param: str, num_s
                         "start": round(u_start + ti * step, 3),
                         "end": round(u_start + (ti + 1) * step, 3),
                         "prob": 0.90,
-                        "speaker": spk_label
+                        "speaker": spk_label,
+                        "lang": utt_lang
                     }
                     collected_words.append(w_dict)
                     live_seg_words.append(w_dict)
@@ -2674,10 +3670,12 @@ def main():
     parser = argparse.ArgumentParser(description="OmeRyth STT Worker – Haute Précision")
     parser.add_argument("--audio", required=True, help="Chemin du fichier audio WAV")
     parser.add_argument("--num-speakers", type=int, default=0, help="Nombre de locuteurs attendus (0 = auto)")
-    parser.add_argument("--lang", default="fr", help="Code langue (fr, en, auto)")
+    parser.add_argument("--lang", default="fr", help="Langue : fr, en, es..., auto (détection libre par passage) ou fr+en (bilingue : FR/EN détectés réplique par réplique)")
+    parser.add_argument("--translate-to", default="fr", choices=["none", "fr"], help="fr = traduit automatiquement les répliques anglaises en français (hors-ligne)")
+    parser.add_argument("--decoding", default="chunked", choices=["chunked", "full"], help="chunked = décodage par blocs de parole (recommandé) ; full = fichier entier (ancien mode)")
     parser.add_argument("--engine", default="whisper", choices=["whisper", "gladia"], help="Moteur de transcription")
     parser.add_argument("--gladia-key", default="sk_gladia_329ab1b6be0948b59240530dee458a2b", help="Clé API Gladia")
-    parser.add_argument("--model", default="small", help="Modèle faster-whisper (tiny, base, small, medium, large-v2, large-v3)")
+    parser.add_argument("--model", default="medium", help="Modèle faster-whisper (tiny, base, small, medium, large-v2, large-v3)")
     parser.add_argument("--threads", type=int, default=4, help="Nombre de threads CPU")
     parser.add_argument("--device", default="auto", help="Périphérique de calcul (auto, cuda, cpu)")
     parser.add_argument("--compute-type", default="auto", help="Type de calcul (auto, float16, int8_float16, int8)")
@@ -2706,7 +3704,28 @@ def main():
         torch.set_num_threads(cpu_threads)
     except Exception:
         pass
-    lang_param = None if args.lang.lower() == "auto" else args.lang.lower()
+    lang_param, allowed_langs = ol.parse_lang_mode(args.lang)
+    lang_stats = {}
+
+    # ── Traducteur EN -> FR (chargement immédiat si EN/bilingue demandé, ou à la demande si détecté) ──
+    translator_box = [None, False]
+
+    def ensure_translator():
+        if args.translate_to != "fr":
+            return None
+        if not translator_box[1]:
+            translator_box[1] = True
+            local_cache_mt = os.path.abspath("whisper/cache")
+            tr = ol.EnFrTranslator(
+                cache_dir=local_cache_mt if os.path.isdir(local_cache_mt) else None,
+                threads=cpu_threads, log=print_info)
+            if tr.load():
+                translator_box[0] = tr
+        return translator_box[0]
+
+    if args.translate_to == "fr" and lang_param in (None, "en"):
+        ensure_translator()
+    translator = translator_box[0]
 
     if not os.path.exists(args.audio):
         print_error(f"Fichier audio introuvable : {args.audio}")
@@ -2745,25 +3764,39 @@ def main():
     else:
         compute_type = "int8" if req_compute == "auto" else req_compute
 
-    informal_lang_hint = lang_param or "fr"
-
     def perform_transcription(dev, comp_type):
+        nonlocal model_name
         local_cache = os.path.abspath("whisper/cache")
         download_root = local_cache if os.path.isdir(local_cache) else None
         print_progress(10, 100, f"Chargement du modèle {model_name.upper()} sur {dev.upper()} ({comp_type})...")
-        mdl = WhisperModel(model_name, device=dev, compute_type=comp_type,
-                           cpu_threads=cpu_threads, download_root=download_root)
-        beam = 5 if dev == "cuda" else (3 if model_name in ("tiny", "base") else 5)
-        opts = build_transcribe_options(lang_param, beam)
-
-        print_progress(20, 100, f"Transcription en cours ({model_name.upper()} sur {dev.upper()})...")
         try:
-            seg_iter, inf = mdl.transcribe(audio_data, **opts)
-        except Exception as e_vad:
-            print_info(f"Notification VAD ({e_vad}) : repli sur décodage direct...")
-            opts["vad_filter"] = False
-            opts.pop("vad_parameters", None)
-            seg_iter, inf = mdl.transcribe(audio_data, **opts)
+            mdl = WhisperModel(model_name, device=dev, compute_type=comp_type,
+                               cpu_threads=cpu_threads, download_root=download_root)
+        except Exception as e_mdl:
+            if model_name != "small":
+                print_info(f"Modèle {model_name.upper()} non disponible hors-ligne ({e_mdl}) : repli sur SMALL...")
+                model_name = "small"
+                mdl = WhisperModel(model_name, device=dev, compute_type=comp_type,
+                                   cpu_threads=cpu_threads, download_root=download_root)
+            else:
+                raise
+        beam = 5 if dev == "cuda" else (3 if model_name in ("tiny", "base") else 5)
+
+        # ── Moteur par blocs de parole (par défaut) : langue correcte par réplique, timings sans dérive ──
+        if args.decoding == "chunked":
+            try:
+                words, dom_lang, n_live, stats = transcribe_chunked(
+                    mdl, audio_data, audio_sr, silence_intervals, lang_param, allowed_langs, beam,
+                    translator_box[0], ensure_translator=ensure_translator)
+                lang_stats.update(stats)
+                return words, dom_lang, n_live
+            except Exception as e_chunk:
+                print_info(f"Moteur par blocs indisponible ({e_chunk}) : repli sur le décodage classique...")
+
+        # ── Décodage classique « fichier entier » (repli) ──
+        opts = build_transcribe_options(lang_param, beam)
+        print_progress(20, 100, f"Transcription en cours ({model_name.upper()} sur {dev.upper()})...")
+        seg_iter, inf = mdl.transcribe(audio_data, **opts)
         det_lang = inf.language if inf.language else (lang_param or "fr")
         tot_dur = total_duration
 
@@ -2772,19 +3805,6 @@ def main():
         last_pct = 20
 
         for segment in seg_iter:
-            seg_text = (segment.text or "").strip()
-            if not seg_text or not any(c.isalnum() for c in seg_text):
-                continue
-            seg_no_speech_p = float(getattr(segment, "no_speech_prob", 0.0))
-            cleaned_seg = clean_text(seg_text, det_lang)
-            if not cleaned_seg or not any(c.isalnum() for c in cleaned_seg):
-                continue
-            norm_seg = re.sub(r"[^\w]", "", cleaned_seg).lower()
-            if norm_seg in _PROMPT_LEAK_WORDS or norm_seg == "transcription" or "amaraorg" in norm_seg:
-                continue
-            if is_known_hallucination(cleaned_seg):
-                continue
-
             if tot_dur > 0:
                 cur_sec = min(segment.end, tot_dur)
                 pct = int(20 + (cur_sec / tot_dur) * 65)
@@ -2792,60 +3812,17 @@ def main():
                     last_pct = pct
                     print_progress(pct, 100, f"Transcription en cours ({format_timecode(cur_sec)[:8]} / {format_timecode(tot_dur)[:8]})...")
 
-            seg_words = []
-            for w in (segment.words or []):
-                w_str = (w.word or "").strip()
-                w_str = _OPEN_MOUTH_ANNOTATION_RE.sub("(BO)", w_str)
-                w_str = _CLOSED_MOUTH_ANNOTATION_RE.sub("(BF)", w_str)
-                w_str = _CLOSED_MOUTH_TOKEN_RE.sub("(BF)", w_str)
-                w_str = _OPEN_MOUTH_TOKEN_RE.sub("(BO)", w_str)
-                if w_str and not any(c.isalnum() for c in w_str):
-                    if seg_words and re.fullmatch(r"[?!.…,;:]+", w_str):
-                        seg_words[-1]["word"] = seg_words[-1]["word"].rstrip(",;:") + w_str
-                    continue
-                if not w_str:
-                    continue
-                clean_w = re.sub(r"[^\w]", "", w_str).lower()
-                if clean_w in _PROMPT_LEAK_WORDS or clean_w in ("transcription", "transcriptionfidele"):
-                    continue
-                w_start = float(w.start) if w.start is not None else float(segment.start)
-                w_end = float(w.end) if w.end is not None else float(segment.end)
-                w_prob = float(getattr(w, "probability", 0.85))
-                seg_words.append({
-                    "word": w_str,
-                    "start": w_start,
-                    "end": w_end,
-                    "prob": w_prob,
-                    "no_speech_prob": seg_no_speech_p,
-                })
-
-            if not seg_words:
-                toks = [t for t in cleaned_seg.split() if any(c.isalnum() for c in t)]
-                if toks:
-                    seg_dur = max(0.1, float(segment.end) - float(segment.start))
-                    step = seg_dur / len(toks)
-                    for i, tok in enumerate(toks):
-                        seg_words.append({
-                            "word": tok,
-                            "start": float(segment.start) + i * step,
-                            "end": float(segment.start) + (i + 1) * step,
-                            "prob": 0.75,
-                            "no_speech_prob": seg_no_speech_p,
-                        })
+            seg_words = process_whisper_segment(segment, det_lang, 0.0, audio_data, audio_sr)
             if not seg_words:
                 continue
-
-            seg_words = sanitize_words(merge_split_french_words(seg_words))
-            if audio_data is not None and audio_sr > 0:
-                seg_words = filter_hallucinated_and_classify_emotional_words(seg_words, audio_data, sr=audio_sr)
-                if not seg_words:
-                    continue
             collected_words.extend(seg_words)
 
-            live_words = refine_word_boundaries_acoustically([dict(x) for x in seg_words], audio_data, sr=audio_sr) if (audio_data is not None and audio_sr > 0) else [dict(x) for x in seg_words]
-            for lp in segment_words_into_clean_phrases(
-                    live_words, silence_intervals=silence_intervals,
-                    pause_threshold=0.45, lang=det_lang, audio_data=audio_data, sr=audio_sr):
+            live_words = refine_word_boundaries_acoustically([dict(x) for x in seg_words], audio_data, sr=audio_sr)
+            live_phrases = segment_words_into_clean_phrases(
+                live_words, silence_intervals=silence_intervals,
+                pause_threshold=0.45, lang=det_lang, audio_data=audio_data, sr=audio_sr)
+            translate_phrases_inplace(live_phrases, translator)
+            for lp in live_phrases:
                 seg_counter += 1
                 print_live_segment({
                     "id": seg_counter, "speaker": "SPEAKER_00",
@@ -2856,9 +3833,9 @@ def main():
         collected_words = sanitize_words(collected_words)
         collected_words = deduplicate_adjacent_words(collected_words)
         collected_words = sanitize_words(merge_split_french_words(collected_words))
-        if audio_data is not None and audio_sr > 0:
-            collected_words = filter_hallucinated_and_classify_emotional_words(collected_words, audio_data, sr=audio_sr)
-            collected_words = refine_word_boundaries_acoustically(collected_words, audio_data, sr=audio_sr)
+        collected_words = filter_hallucinated_and_classify_emotional_words(collected_words, audio_data, sr=audio_sr)
+        collected_words = refine_word_boundaries_acoustically(collected_words, audio_data, sr=audio_sr)
+        lang_stats[det_lang] = total_duration
         return collected_words, det_lang, seg_counter
 
     all_words = []
@@ -2913,28 +3890,41 @@ def main():
         all_words, silence_intervals=silence_intervals, pause_threshold=0.45,
         lang=detected_lang, audio_data=audio_data, sr=audio_sr)
 
-    # ── 2. Diarisation ──
+    # ── 2. Diarisation (exécutée avant traduction pour préserver l'intégrité des phrases par locuteur) ──
     num_spk = args.num_speakers
     if num_spk != 1 and len(phrases) > 1:
         if args.engine == "gladia":
-            # Gladia a déjà assigné les locuteurs de manière fiable dans l'API
+            spk_to_id = {}
             for p in phrases:
-                spk_candidates = [w.get("speaker") for w in p.get("words", []) if w.get("speaker")]
+                spk_candidates = [w.get("speaker") for w in p.get("words", []) if w.get("speaker") is not None]
                 if spk_candidates:
-                    p["speaker"] = max(set(spk_candidates), key=spk_candidates.count)
-                elif not p.get("speaker"):
-                    p["speaker"] = "SPEAKER_00"
+                    chosen_spk = max(set(spk_candidates), key=spk_candidates.count)
+                else:
+                    chosen_spk = p.get("speaker") or "SPEAKER_00"
+                m_spk_num = re.search(r"(\d+)", str(chosen_spk))
+                if m_spk_num:
+                    spk_idx = int(m_spk_num.group(1))
+                else:
+                    if chosen_spk not in spk_to_id:
+                        spk_to_id[chosen_spk] = len(spk_to_id)
+                    spk_idx = spk_to_id[chosen_spk]
+                p["speaker"] = f"SPEAKER_{spk_idx:02d}"
+                p["character_label"] = f"Personnage {spk_idx + 1}"
+                p["speaker_confidence"] = 0.92
         else:
-            print_progress(91, 100, "Diarisation des répliques (pitch F0 & timbre)...")
+            print_progress(89, 100, "Diarisation des répliques (pitch F0 & timbre)...")
             phrases = diarize_clean_phrases(args.audio, phrases, num_spk)
     else:
         for p in phrases:
             p["speaker"] = "SPEAKER_00"
+            p.setdefault("character_label", "Personnage 1")
+            p.setdefault("speaker_confidence", 0.95)
 
-    # ── 3. Fusion des micro-fragments et mots orphelins ──
+    # ── 3. Fusion des micro-fragments et mots orphelins (dans la langue source) ──
     phrases = merge_consecutive_same_speaker_phrases(phrases, silence_intervals=silence_intervals,
-                                                     max_gap=0.15, max_duration=6.5, max_words=25)
-    phrases = resolve_orphan_phrases(phrases, max_duration=6.5)
+                                                     max_gap=0.15, max_duration=6.5, max_words=25,
+                                                     audio_data=audio_data, sr=audio_sr)
+    phrases = resolve_orphan_phrases(phrases, max_duration=6.5, audio_data=audio_data, sr=audio_sr)
 
     phrases = [p for p in phrases if p.get("text") and any(c.isalnum() for c in p["text"])]
     for p in phrases:
@@ -2949,30 +3939,86 @@ def main():
         p["words"] = p_words
     phrases = [p for p in phrases if p.get("words")]
 
+    # ── 3b. Calage acoustique fin des bornes de phrases AVANT traduction (pour que le recalage EN->FR
+    #        parte des vraies attaques et extinctions vocales de la voix anglaise) ──
+    prev_tight_end = 0.0
+    for ph_idx, phrase in enumerate(phrases):
+        clamp_phrase_duration_safeguard(phrase, audio_data=audio_data, sr=audio_sr, stage="3b-pré")
+        p_words = phrase["words"]
+        p_start = round(max(0.0, float(p_words[0]["start"])), 3)
+        p_end = round(max(p_start + MIN_PHRASE_DUR_SEC, float(p_words[-1]["end"])), 3)
+        next_ph_start = float(phrases[ph_idx + 1].get("start", 999999.0)) if (ph_idx + 1 < len(phrases)) else None
+        p_start, p_end = tighten_phrase_boundaries_acoustically(
+            p_start, p_end, p_words, silence_intervals=silence_intervals,
+            audio_data=audio_data, sr=audio_sr, prev_end_sec=prev_tight_end, next_start_sec=next_ph_start
+        )
+        phrase["start"] = p_start
+        phrase["end"] = p_end
+        clamp_phrase_duration_safeguard(phrase, audio_data=audio_data, sr=audio_sr, stage="3b-post")
+        prev_tight_end = phrase["end"]
+
+    # ── 3c. Traduction automatique EN -> FR des répliques anglaises (timings recalés sur la trajectoire source) ──
+    translated_count = 0
+    has_en_phrases = any(p.get("lang") == "en" for p in phrases)
+    active_translator = ensure_translator() if has_en_phrases else translator_box[0]
+    if active_translator is not None and has_en_phrases:
+        print_progress(92, 100, "Traduction des répliques anglaises en français...")
+        translated_count = translate_phrases_inplace(phrases, active_translator, audio_data=audio_data, sr=audio_sr)
+        en_left = sum(1 for p in phrases if p.get("lang") == "en")
+        if translated_count:
+            print_info(f"{translated_count} réplique(s) anglaise(s) traduite(s) en français.")
+            phrases = resolve_orphan_phrases(phrases, max_duration=6.5, audio_data=audio_data, sr=audio_sr)
+        if en_left:
+            print_info(f"{en_left} réplique(s) anglaise(s) conservée(s) en version originale (traduction impossible).")
+
     # ── 4. Segments finaux ──
-    print_progress(95, 100, "Génération des repères et envoi vers OmeRyth...")
+    print_progress(95, 100, "Génération des repères, contrôle qualité et envoi vers OmeRyth...")
+    adaptation_engine = oa.DubbingAdaptationEngine()
+    ctx_global = oa.ContextAndEmotionAnalyzer.extract_dialogue_context(phrases)
+    prefer_vous_global = bool(ctx_global.get("prefer_vous", False))
+    rms_all = [float(p.get("_acoustic_profile", {}).get("rms", 0.0)) for p in phrases if p.get("_acoustic_profile")]
+    scene_rms_med = float(np.median([r for r in rms_all if r > 1e-5])) if any(r > 1e-5 for r in rms_all) else 0.03
+
+    # Détection acoustique globale du genre de chaque personnage (M/F)
+    spk_pitches_all = {}
+    for p in phrases:
+        spk = p.get("speaker") or "SPEAKER_00"
+        pitch = float(p.get("_acoustic_profile", {}).get("pitch", 0.0))
+        if pitch > 60:
+            spk_pitches_all.setdefault(spk, []).append(pitch)
+    spk_genders_all = {
+        spk: ("M" if float(np.median(plist)) < 165 else "F")
+        for spk, plist in spk_pitches_all.items()
+    }
+
     final_segments = []
     prev_end = 0.0
     for ph_idx, phrase in enumerate(phrases):
+        clamp_phrase_duration_safeguard(phrase, audio_data=audio_data, sr=audio_sr, stage="étape-4-pré")
         p_words = phrase["words"]
-        raw_start = round(max(0.0, float(p_words[0]["start"])), 3)
-        p_start = raw_start
-        p_end = round(max(p_start + 0.15, float(p_words[-1]["end"])), 3)
+        p_start = round(max(0.0, float(p_words[0]["start"])), 3)
+        p_end = round(max(p_start + MIN_PHRASE_DUR_SEC, float(p_words[-1]["end"])), 3)
 
         prev_end_bound = final_segments[-1]["end"] if final_segments else 0.0
         next_ph_start = float(phrases[ph_idx + 1].get("start", 999999.0)) if (ph_idx + 1 < len(phrases)) else None
+        # Toujours recaler acoustiquement sur l'audio réel (même pour les répliques traduites)
         p_start, p_end = tighten_phrase_boundaries_acoustically(
             p_start, p_end, p_words, silence_intervals=silence_intervals,
             audio_data=audio_data, sr=audio_sr, prev_end_sec=prev_end_bound, next_start_sec=next_ph_start
         )
+        phrase["start"] = p_start
+        phrase["end"] = p_end
+        clamp_phrase_duration_safeguard(phrase, audio_data=audio_data, sr=audio_sr, stage="étape-4-post")
+        p_start = float(phrase["start"])
+        p_end = float(phrase["end"])
 
-        # Si la réplique précédente empiète sur les 0.06s d'écart requis :
+        # Si la réplique précédente empiète sur les 0.10s d'écart requis :
         # Raccourcir la fin de la réplique précédente sans retarder le début de la nouvelle réplique !
-        if final_segments and final_segments[-1]["end"] > round(p_start - 0.06, 3):
+        if final_segments and final_segments[-1]["end"] > round(p_start - MIN_PHRASE_GAP_SEC, 3):
             prev_seg = final_segments[-1]
-            prev_seg["end"] = round(max(prev_seg["start"] + 0.15, round(p_start - 0.06, 3)), 3)
+            prev_seg["end"] = round(max(prev_seg["start"] + MIN_PHRASE_DUR_SEC, round(p_start - MIN_PHRASE_GAP_SEC, 3)), 3)
             prev_seg["end_timecode"] = format_timecode(prev_seg["end"])
-            prev_seg["duration"] = round(max(0.1, prev_seg["end"] - prev_seg["start"]), 3)
+            prev_seg["duration"] = round(max(MIN_PHRASE_DUR_SEC, prev_seg["end"] - prev_seg["start"]), 3)
             if prev_seg.get("words"):
                 prev_seg["words"][-1]["end"] = min(prev_seg["words"][-1]["end"], prev_seg["end"])
 
@@ -2990,10 +4036,10 @@ def main():
             w["start"] = max(prev_e, w_s)
             w["end"] = round(max(float(w["end"]), float(w["start"]) + 0.05), 3)
 
-        p_end = round(max(p_start + 0.15, float(p_words[-1]["end"])), 3)
+        p_end = round(max(p_start + MIN_PHRASE_DUR_SEC, min(p_end, float(p_words[-1]["end"]))), 3)
         if next_ph_start is not None and next_ph_start < 900000.0:
-            if p_end > round(next_ph_start - 0.08, 3):
-                p_end = max(p_start + 0.15, round(next_ph_start - 0.08, 3))
+            if p_end > round(next_ph_start - MIN_PHRASE_GAP_SEC, 3):
+                p_end = max(p_start + MIN_PHRASE_DUR_SEC, round(next_ph_start - MIN_PHRASE_GAP_SEC, 3))
                 if p_words:
                     p_words[-1]["end"] = min(p_words[-1]["end"], p_end)
 
@@ -3002,23 +4048,120 @@ def main():
             for w in p_words
         ]
 
+        seg_duration = round(max(MIN_PHRASE_DUR_SEC, p_end - p_start), 3)
+        ac_prof = phrase.get("_acoustic_profile") or {}
+        if not phrase.get("emotion"):
+            emo_res = oa.ContextAndEmotionAnalyzer.detect_emotion_and_register(
+                text=phrase.get("text", ""),
+                src_text=phrase.get("source_text", ""),
+                words=clean_p_words,
+                audio_rms=float(ac_prof.get("rms", 0.0)),
+                f0_median=float(ac_prof.get("pitch", 0.0)),
+                f0_iqr=float(ac_prof.get("pitch_iqr", 0.0)),
+                spectral_flatness=float(ac_prof.get("flatness", 0.0)),
+                hnr_db=float(ac_prof.get("hnr_db", 10.0)),
+                scene_rms_median=scene_rms_med,
+            )
+            phrase["emotion"] = emo_res["emotion"]
+            phrase["register"] = emo_res["register"]
+
+        emotion = phrase.get("emotion", "neutre")
+        register = phrase.get("register", "courant")
+
+        if not phrase.get("translated"):
+            refined_fr = oa.refine_french_native_transcription(phrase["text"], emotion=emotion)
+            phrase["text"] = refined_fr
+
         text = finalize_phrase_text(phrase["text"])
         if not text:
             continue
+
+        adapt_bundle = phrase.get("adaptation_bundle")
+        if not adapt_bundle:
+            src_lang_seg = "en" if phrase.get("source_text") else (phrase.get("lang") or "fr")
+            cur_spk_code = phrase.get("speaker", "SPEAKER_00")
+            cur_spk_gender = spk_genders_all.get(cur_spk_code, "M")
+            adapt_bundle = adaptation_engine.generate_adaptations_for_segment(
+                src_text=phrase.get("source_text") or text,
+                neural_candidates=[text],
+                duration=seg_duration,
+                emotion=emotion,
+                register=register,
+                prefer_vous=prefer_vous_global,
+                source_lang=src_lang_seg,
+                speaker_gender=cur_spk_gender,
+            )
+
+        adapts_map = adapt_bundle.get("adaptations") or {}
+        v_fidele = (adapts_map.get("fidele") or {}).get("text") or text
+        v_doublage = (adapts_map.get("doublage") or {}).get("text") or text
+        v_synchro = (adapts_map.get("synchro") or {}).get("text") or text
+        v_courte = (adapts_map.get("courte") or {}).get("text") or text
+        scores_map = adapt_bundle.get("scores") or {}
+        qc_map = adapt_bundle.get("qc") or {}
+
+        spk_code = phrase.get("speaker", "SPEAKER_00")
+        spk_conf = float(phrase.get("speaker_confidence", 0.90))
+        char_label = phrase.get("character_label")
+        if not char_label:
+            m_spk = re.search(r"(\d+)$", str(spk_code))
+            spk_idx = (int(m_spk.group(1)) + 1) if m_spk else 1
+            char_label = f"Personnage {spk_idx}"
+
+        is_trans = bool(phrase.get("translated") or phrase.get("source_text"))
+        seg_seps = compute_rhythmic_separators(
+            text,
+            clean_p_words,
+            audio_data=audio_data,
+            sr=audio_sr,
+            translated=is_trans,
+            source_words=phrase.get("source_words"),
+            source_pause_boundaries=phrase.get("source_pause_boundaries"),
+            phrase_start=p_start,
+            phrase_end=p_end,
+        )
+
         seg_data = {
             "id": len(final_segments) + 1,
-            "speaker": phrase.get("speaker", "SPEAKER_00"),
+            "speaker": spk_code,
+            "character_label": char_label,
+            "speaker_confidence": round(spk_conf, 2),
             "start": p_start,
             "end": p_end,
             "start_timecode": format_timecode(p_start),
             "end_timecode": format_timecode(p_end),
-            "duration": round(max(0.1, p_end - p_start), 3),
+            "duration": seg_duration,
             "text": text,
+            "syllables": int(adapt_bundle.get("syllables") or oa.ProsodyAndLabialAnalyzer.count_french_syllables(text)),
+            "source_syllables": int(adapt_bundle.get("source_syllables") or 0),
+            "estimated_duration": float(adapt_bundle.get("estimated_duration") or seg_duration),
+            "emotion": emotion,
+            "register": register,
+            "selected_version": str(adapt_bundle.get("selected_version") or "synchro"),
+            "version_fidele": v_fidele,
+            "version_doublage": v_doublage,
+            "version_synchro": v_synchro,
+            "version_courte": v_courte,
+            "quality_score": float(scores_map.get("global_score", 90.0)),
+            "quality_passed": bool(qc_map.get("passed", True)),
             "words": clean_p_words,
-            "separators": compute_rhythmic_separators(text, clean_p_words, audio_data=audio_data, sr=audio_sr),
+            "separators": seg_seps,
+            "adaptations": adapts_map,
+            "scores": scores_map,
+            "qc": qc_map,
         }
+        if phrase.get("lang"):
+            seg_data["lang"] = phrase["lang"]
+        if phrase.get("source_text"):
+            seg_data["source_text"] = phrase["source_text"]
+        if phrase.get("translated"):
+            seg_data["translated"] = True
         final_segments.append(seg_data)
         prev_end = p_end
+
+    # Arrondi final sur la grille 0.1 s (START, END, INNER et résolution de conflits par pas de 0.1 s)
+    final_segments = snap_segments_to_tenth_grid(final_segments)
+    for seg_data in final_segments:
         print_segment(seg_data)
 
     print_progress(98, 100, "Sauvegarde du rapport final...")
@@ -3033,6 +4176,9 @@ def main():
                 "audio_file": os.path.abspath(args.audio),
                 "model": ("Solaria-1" if args.engine == "gladia" else model_name),
                 "language": detected_lang,
+                "language_mode": args.lang,
+                "language_share_seconds": {k: round(v, 2) for k, v in lang_stats.items()},
+                "translated_phrases": translated_count,
                 "device": used_device,
                 "compute_type": used_compute_type,
                 "threads": cpu_threads,

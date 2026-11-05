@@ -26,6 +26,18 @@ public class TextItem {
     /** Rôle / personnage assigné à cette réplique (couleur, nom du comédien) */
     public Role role = null;
 
+    /** Métadonnées d'adaptation doublage (Section 9 — Bande Rythmo) */
+    public String sourceText = null;
+    public String emotion = null;
+    public int syllables = 0;
+    public double speakerConfidence = 0.0;
+    public String selectedVersion = null;
+    public String versionFidele = null;
+    public String versionDoublage = null;
+    public String versionSynchro = null;
+    public String versionCourte = null;
+    public double qualityScore = 0.0;
+
     public TextItem(String text, int x, int band) {
         this.text = text;
         this.x = x;

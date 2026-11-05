@@ -284,6 +284,31 @@ public class FileUtils {
         saveAppState(props);
     }
 
+    /**
+     * Charge la langue de transcription sélectionnée ("fr", "en" ou "fr+en"). Défaut : "fr".
+     */
+    public static String loadTranscriptionLanguage() {
+        Properties props = loadAppState();
+        String lang = props.getProperty("transcription_language", "fr");
+        if (lang == null || lang.isBlank()) return "fr";
+        lang = lang.trim().toLowerCase();
+        if (lang.equals("en") || lang.equals("fr+en")) return lang;
+        return "fr";
+    }
+
+    /**
+     * Sauvegarde la langue de transcription sélectionnée ("fr", "en" ou "fr+en").
+     */
+    public static void saveTranscriptionLanguage(String lang) {
+        Properties props = loadAppState();
+        String clean = (lang != null) ? lang.trim().toLowerCase() : "fr";
+        if (!clean.equals("en") && !clean.equals("fr+en")) {
+            clean = "fr";
+        }
+        props.setProperty("transcription_language", clean);
+        saveAppState(props);
+    }
+
     private static int parseInt(String value, int fallback) {
         try {
             return Integer.parseInt(value);

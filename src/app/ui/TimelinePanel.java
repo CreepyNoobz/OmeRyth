@@ -911,9 +911,9 @@ public class TimelinePanel extends JPanel {
      *   positionQuantifiée = round(worldX / pasEnPixels) * pasEnPixels
      */
     public int snapWorldXToTenth(double worldX) {
-        double step = pixelsPerSecond * 0.1;
-        if (step <= 0) return (int) Math.round(worldX);
-        return (int) Math.round(Math.round(worldX / step) * step);
+        if (pixelsPerSecond <= 0) return (int) Math.round(worldX);
+        double snappedSec = app.services.SpeechWorkflowService.snapTenth(worldX / pixelsPerSecond);
+        return (int) Math.round(snappedSec * pixelsPerSecond);
     }
 
     public int snapWorldXToTenth(int worldX) {

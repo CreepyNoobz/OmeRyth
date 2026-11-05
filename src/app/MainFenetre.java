@@ -1282,6 +1282,10 @@ public class MainFenetre extends JFrame {
 
         // Calcul de la bande maximale nécessaire et extension automatique
         int maxNeededBand = baseTargetBand + maxSpeakerIdx;
+        for (SpeechWorkflowService.TranscriptionSegment seg : segments) {
+            int b = (seg.assignedBand >= 0) ? seg.assignedBand : (baseTargetBand + seg.getSpeakerIndex());
+            maxNeededBand = Math.max(maxNeededBand, b);
+        }
         if (maxNeededBand >= timelinePanel.getBandCount()) {
             timelinePanel.setBandCount(maxNeededBand + 1);
         }
@@ -1305,8 +1309,7 @@ public class MainFenetre extends JFrame {
         // Regrouper les segments par bande
         Map<Integer, java.util.List<SpeechWorkflowService.TranscriptionSegment>> segmentsByBand = new HashMap<>();
         for (SpeechWorkflowService.TranscriptionSegment seg : segments) {
-            int spkIdx = seg.getSpeakerIndex();
-            int band = baseTargetBand + spkIdx;
+            int band = (seg.assignedBand >= 0) ? seg.assignedBand : (baseTargetBand + seg.getSpeakerIndex());
             segmentsByBand.computeIfAbsent(band, k -> new ArrayList<>()).add(seg);
         }
 
@@ -1373,31 +1376,33 @@ public class MainFenetre extends JFrame {
                     }
 
                     // Règle stricte OmeRyth :
-                    // Si l'écart entre la fin de prevSeg et le début de seg est inférieur à 0.10s (gap < 0.10s) :
-                    // NE PAS créer de nouvelle phrase, mais fusionner et insérer un séparateur interne (INNER) !
-                    double gap = seg.getStartSeconds() - prevSeg.getEndSeconds();
-                    if (gap < 0.10) {
+                    // Si l'écart entre la fin de prevSeg et le début de seg est un chevauchement ou un micro-enchaînement (gap < 0.08s) :
+                    // fusionner et insérer un séparateur interne (INNER) sur la grille 0.1s.
+                    // Si l'écart est >= 0.08s (ex: 0.10s sur la grille), ce sont deux phrases distinctes qui doivent rester séparées !
+                    double rawGap = seg.getStartSeconds() - prevSeg.getEndSeconds();
+                    double snappedGap = SpeechWorkflowService.snapTenth(rawGap);
+                    if (seg.getSpeakerIndex() == prevSeg.getSpeakerIndex() && snappedGap < 0.10 && rawGap < 0.08) {
                         String pText = prevSeg.getText().trim();
                         String cText = seg.getText().trim();
                         int splitIdx = pText.length() + 1; // position du début du texte ajouté après l'espace
 
                         prevSeg.text = pText + " " + cText;
 
-                        // Séparateur rythmique interne posé au début du deuxième fragment
-                        double sepTime = seg.getStartSeconds();
-                        if (sepTime <= prevSeg.getStartSeconds()) {
-                            sepTime = prevSeg.getStartSeconds() + 0.08;
-                        }
+                        // Séparateur rythmique interne posé au début du deuxième fragment (arrondi au 0.1s)
+                        double sepTime = SpeechWorkflowService.snapTenth(seg.getStartSeconds());
+                        double prevStartSnap = SpeechWorkflowService.snapTenth(prevSeg.getStartSeconds());
                         if (prevSeg.separators == null) {
                             prevSeg.separators = new ArrayList<>();
                         }
-                        prevSeg.separators.add(new SpeechWorkflowService.RhythmicSeparator(sepTime, splitIdx));
+                        if (sepTime >= SpeechWorkflowService.snapTenth(prevStartSnap + 0.1)) {
+                            prevSeg.separators.add(new SpeechWorkflowService.RhythmicSeparator(sepTime, splitIdx));
+                        }
 
                         // Décaler et reporter les séparateurs internes déjà existants de seg
                         if (seg.getSeparators() != null && !seg.getSeparators().isEmpty()) {
                             for (SpeechWorkflowService.RhythmicSeparator rsep : seg.getSeparators()) {
                                 prevSeg.separators.add(new SpeechWorkflowService.RhythmicSeparator(
-                                        rsep.getTime(),
+                                        SpeechWorkflowService.snapTenth(rsep.getTime()),
                                         rsep.getSplitIndex() + splitIdx
                                 ));
                             }
@@ -1409,25 +1414,27 @@ public class MainFenetre extends JFrame {
                             prevSeg.words.addAll(seg.words);
                         }
 
-                        prevSeg.endSeconds = Math.max(prevSeg.endSeconds, seg.endSeconds);
+                        prevSeg.endSeconds = SpeechWorkflowService.snapTenth(Math.max(prevSeg.endSeconds, seg.endSeconds));
                         continue;
                     }
 
                     // Phrases distinctes :
-                    // Laisser au moins 0.08s de décalage entre la fin de la précédente et le début réel de la nouvelle
-                    double curActualStart = Math.max(0.0, seg.startSeconds);
-                    if (prevSeg.endSeconds > curActualStart - 0.08) {
-                        prevSeg.endSeconds = Math.max(prevSeg.startSeconds + 0.15, curActualStart - 0.08);
+                    // Garantir au moins 0.1s de décalage sur la grille 0.1s entre la fin de la précédente et le début de la nouvelle
+                    double curActualStart = SpeechWorkflowService.snapTenth(Math.max(0.0, seg.startSeconds));
+                    prevSeg.startSeconds = SpeechWorkflowService.snapTenth(Math.max(0.0, prevSeg.startSeconds));
+                    prevSeg.endSeconds = SpeechWorkflowService.snapTenth(prevSeg.endSeconds);
+                    if (prevSeg.endSeconds > SpeechWorkflowService.snapTenth(curActualStart - 0.1)) {
+                        prevSeg.endSeconds = Math.max(
+                                SpeechWorkflowService.snapTenth(prevSeg.startSeconds + 0.2),
+                                SpeechWorkflowService.snapTenth(curActualStart - 0.1)
+                        );
                     }
                 }
                 cleanBandSegments.add(seg);
             }
             bandSegments = cleanBandSegments;
 
-            int minPhraseGapPixels = Math.max(1, (int) Math.round(pps * 0.08));
-            int minInnerGapPixels = Math.max(10, (int) Math.round(pps * 0.15));
-
-            // Insérer chaque réplique comme une phrase rythmo autonome avec START, INNER et END
+            // Insérer chaque réplique comme une phrase rythmo autonome avec START, INNER et END sur la grille 0.1s
             for (int i = 0; i < bandSegments.size(); i++) {
                 SpeechWorkflowService.TranscriptionSegment seg = bandSegments.get(i);
                 String txt = (seg.text != null) ? seg.text.trim() : "";
@@ -1435,50 +1442,78 @@ public class MainFenetre extends JFrame {
 
                 Role spkRole = speakerRolesMap.get(seg.getSpeakerIndex());
 
-                // Calage temporel 1:1 au milliseconde près avec la voix (sans arrondi grossier au dixième)
-                double segStartSec = Math.max(0.0, seg.startSeconds);
-                double segEndSec = seg.endSeconds;
-                if (segEndSec <= segStartSec) {
-                    segEndSec = segStartSec + 0.20;
+                // Arrondi strict au 0.1s (half-up) en secondes AVANT conversion en pixels
+                double segStartSec = SpeechWorkflowService.snapTenth(Math.max(0.0, seg.startSeconds));
+                double segEndSec = SpeechWorkflowService.snapTenth(seg.endSeconds);
+                if (segEndSec < SpeechWorkflowService.snapTenth(segStartSec + 0.2)) {
+                    segEndSec = SpeechWorkflowService.snapTenth(segStartSec + 0.2);
                 }
 
-                int segStartX = (int) Math.round(segStartSec * pps);
-                int segEndX = (int) Math.round(segEndSec * pps);
-                if (segEndX <= segStartX) {
-                    segEndX = segStartX + Math.max(5, (int) Math.round(pps * 0.08));
-                }
-
-                // Si un prochain segment existe sur la même bande, borner la fin pour laisser AU MOINS 0.08s de décalage
-                // sans jamais repousser le début du prochain segment dans le temps !
+                // Si un prochain segment existe sur la même bande, borner la fin par pas de 0.1s (écart min = 0.1s, durée min = 0.2s)
+                // Sans jamais repousser le début de la réplique suivante dans le futur !
                 if (i + 1 < bandSegments.size()) {
-                    double nextActualStart = Math.max(0.0, bandSegments.get(i + 1).startSeconds);
-                    int nextStartX = (int) Math.round(nextActualStart * pps);
-                    int maxAllowedEndX = nextStartX - minPhraseGapPixels;
-                    if (segEndX > maxAllowedEndX) {
-                        segEndX = maxAllowedEndX;
-                        if (segEndX <= segStartX) {
-                            segEndX = Math.max(segStartX + 1, nextStartX - 1);
-                        }
+                    SpeechWorkflowService.TranscriptionSegment nextSeg = bandSegments.get(i + 1);
+                    double nextStartSec = SpeechWorkflowService.snapTenth(Math.max(0.0, nextSeg.startSeconds));
+                    double maxAllowedEndSec = SpeechWorkflowService.snapTenth(nextStartSec - 0.1);
+                    if (segEndSec > maxAllowedEndSec) {
+                        double minEndSec = SpeechWorkflowService.snapTenth(segStartSec + 0.2);
+                        segEndSec = Math.max(minEndSec, maxAllowedEndSec);
                     }
                 }
 
+                seg.startSeconds = segStartSec;
+                seg.endSeconds = segEndSec;
+                int segStartX = (int) Math.round(segStartSec * pps);
+                int segEndX = (int) Math.round(segEndSec * pps);
+
                 TextItem item = new TextItem(txt, segStartX, band);
                 item.role = spkRole;
+                item.sourceText = seg.sourceText;
+                item.emotion = seg.emotion;
+                item.syllables = seg.getSyllables();
+                item.speakerConfidence = seg.speakerConfidence;
+                item.selectedVersion = seg.selectedVersion;
+                item.versionFidele = seg.versionFidele;
+                item.versionDoublage = seg.versionDoublage;
+                item.versionSynchro = seg.versionSynchro;
+                item.versionCourte = seg.versionCourte;
+                item.qualityScore = seg.qualityScore;
                 textManager.addTextItem(item);
 
                 // Séparateur Début (vert ▶)
                 textManager.addSeparator(band, segStartX, SeparatorMark.Type.START);
 
                 if (seg.getSeparators() != null && !seg.getSeparators().isEmpty()) {
+                    double lastSepSec = segStartSec;
                     int lastSepX = segStartX;
+                    int lastSplitIdx = 0;
+                    boolean isTranslatedSeg = (seg.sourceText != null && !seg.sourceText.trim().isEmpty());
+                    double minInnerStepSec = isTranslatedSeg ? 0.2 : 0.1;
+
                     for (SpeechWorkflowService.RhythmicSeparator rsep : seg.getSeparators()) {
-                        int rsepX = timelinePanel.snapWorldXToTenth(rsep.getTime() * pps);
-                        int clampGap = Math.max(5, (int) Math.round(pps * 0.08));
-                        if (rsepX <= lastSepX) rsepX = lastSepX + clampGap;
-                        if (rsepX >= segEndX) rsepX = segEndX - clampGap;
+                        double rsepSec = SpeechWorkflowService.snapTenth(rsep.getTime());
+                        int splitIdx = rsep.getSplitIndex();
+                        // Ne jamais pousser un INNER hors grille par clampGap : s'il est trop proche des bornes
+                        // ou du séparateur précédent après snap 0.1s, on le supprime.
+                        double boundaryMargin = 0.1;
+                        if (rsepSec < SpeechWorkflowService.snapTenth(segStartSec + boundaryMargin)) continue;
+                        if (rsepSec > SpeechWorkflowService.snapTenth(segEndSec - boundaryMargin)) continue;
+                        if (lastSepSec > segStartSec && rsepSec < SpeechWorkflowService.snapTenth(lastSepSec + minInnerStepSec)) continue;
+                        if (rsepSec <= lastSepSec || splitIdx <= lastSplitIdx || splitIdx >= txt.length()) continue;
+
+                        if (isTranslatedSeg) {
+                            String before = txt.substring(0, splitIdx).trim();
+                            int lastSpace = before.lastIndexOf(' ');
+                            String lastWord = (lastSpace >= 0) ? before.substring(lastSpace + 1) : before;
+                            if (isFrenchCliticWord(lastWord)) continue;
+                        }
+
+                        int rsepX = (int) Math.round(rsepSec * pps);
                         if (rsepX > lastSepX && rsepX < segEndX) {
-                            textManager.addSeparator(band, rsepX, SeparatorMark.Type.INNER, rsep.getSplitIndex());
+                            textManager.addSeparator(band, rsepX, SeparatorMark.Type.INNER, splitIdx);
+                            lastSepSec = rsepSec;
                             lastSepX = rsepX;
+                            lastSplitIdx = splitIdx;
                         }
                     }
                 }
@@ -1507,6 +1542,11 @@ public class MainFenetre extends JFrame {
     private static boolean isFrenchCliticWord(String word) {
         if (word == null) return false;
         String clean = word.toLowerCase().trim().replaceAll("^[^a-zà-ÿ0-9'-]+|[^a-zà-ÿ0-9'-]+$", "");
+        // Permettre les pauses expressives/rythmiques après conjonctions et pronoms détachés (ex: "Et | TU | peux...")
+        if (clean.equals("et") || clean.equals("tu") || clean.equals("toi") || clean.equals("moi")
+                || clean.equals("mais") || clean.equals("non") || clean.equals("oui") || clean.equals("alors")) {
+            return false;
+        }
         return FRENCH_CLITICS_SET.contains(clean);
     }
 

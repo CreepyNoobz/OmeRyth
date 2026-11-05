@@ -1,6 +1,8 @@
 package app.services;
 
 import java.io.*;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.text.SimpleDateFormat;
@@ -27,6 +29,17 @@ import app.ui.TextManager;
  * </p>
  */
 public class SpeechWorkflowService {
+
+    public static final double GRID_STEP_SEC = 0.1;
+    public static final double MIN_PHRASE_GAP_SEC = 0.1;
+    public static final double MIN_PHRASE_DUR_SEC = 0.2;
+
+    /**
+     * Arrondi half-up strict au dixième de seconde (0.1 s), float-safe (0.15 -> 0.2, 0.14 -> 0.1).
+     */
+    public static double snapTenth(double t) {
+        return BigDecimal.valueOf(t).setScale(1, RoundingMode.HALF_UP).doubleValue();
+    }
 
     private static final Set<Process> ACTIVE_PROCESSES = Collections.synchronizedSet(new HashSet<>());
     private Process currentProcess = null;
@@ -135,6 +148,22 @@ public class SpeechWorkflowService {
         public List<WordTiming> words = new ArrayList<>();
         public List<RhythmicSeparator> separators = new ArrayList<>();
         public String customRoleName = null;
+        public String sourceText = null;
+        public String characterLabel = null;
+        public double speakerConfidence = 0.90;
+        public String emotion = "neutre";
+        public String register = "courant";
+        public int syllables = 0;
+        public int sourceSyllables = 0;
+        public double estimatedDuration = 0.0;
+        public String selectedVersion = "synchro";
+        public String versionFidele = null;
+        public String versionDoublage = null;
+        public String versionSynchro = null;
+        public String versionCourte = null;
+        public double qualityScore = 90.0;
+        public boolean qualityPassed = true;
+        public int assignedBand = -1;
 
         public TranscriptionSegment(int id, String speaker, double startSeconds, double endSeconds, String text) {
             this.id = id;
@@ -142,6 +171,11 @@ public class SpeechWorkflowService {
             this.startSeconds = startSeconds;
             this.endSeconds = endSeconds;
             this.text = text;
+            this.syllables = estimateFrenchSyllables(text);
+            this.versionFidele = text;
+            this.versionDoublage = text;
+            this.versionSynchro = text;
+            this.versionCourte = text;
         }
 
         public int getId() { return id; }
@@ -152,6 +186,66 @@ public class SpeechWorkflowService {
         public double getDuration() { return Math.max(0, endSeconds - startSeconds); }
         public List<WordTiming> getWords() { return words; }
         public List<RhythmicSeparator> getSeparators() { return separators; }
+        public String getSourceText() { return sourceText; }
+        public double getSpeakerConfidence() { return speakerConfidence; }
+        public String getEmotion() { return emotion != null ? emotion : "neutre"; }
+        public int getSyllables() { return syllables > 0 ? syllables : estimateFrenchSyllables(text); }
+        public double getQualityScore() { return qualityScore; }
+
+        public String getAdaptationForVersion(String versionKey) {
+            if (versionKey == null) return text;
+            switch (versionKey.toLowerCase(Locale.ROOT).trim()) {
+                case "fidele":
+                case "fidèle":
+                case "v1":
+                    return (versionFidele != null && !versionFidele.isBlank()) ? versionFidele : text;
+                case "doublage":
+                case "adaptée doublage":
+                case "adaptee doublage":
+                case "v2":
+                    return (versionDoublage != null && !versionDoublage.isBlank()) ? versionDoublage : text;
+                case "synchro":
+                case "synchronisation":
+                case "v3":
+                    return (versionSynchro != null && !versionSynchro.isBlank()) ? versionSynchro : text;
+                case "courte":
+                case "v4":
+                    return (versionCourte != null && !versionCourte.isBlank()) ? versionCourte : text;
+                default:
+                    return text;
+            }
+        }
+
+        public void selectAdaptationVersion(String versionKey) {
+            String normalized = normalizeVersionKey(versionKey);
+            String targetText = getAdaptationForVersion(normalized);
+            this.selectedVersion = normalized;
+            if (targetText != null && !targetText.isBlank()) {
+                this.text = targetText.trim();
+                this.syllables = estimateFrenchSyllables(this.text);
+                retimeWordsForUpdatedText();
+            }
+        }
+
+        public void retimeWordsForUpdatedText() {
+            if (this.text == null || this.text.isBlank()) return;
+            String[] tokens = this.text.trim().split("\\s+");
+            List<String> validTokens = new ArrayList<>();
+            for (String tok : tokens) {
+                if (hasAlphanumeric(tok)) validTokens.add(tok.trim());
+            }
+            if (validTokens.isEmpty()) return;
+            double s0 = this.startSeconds;
+            double e0 = Math.max(s0 + 0.15, this.endSeconds);
+            double dur = e0 - s0;
+            double step = dur / validTokens.size();
+            this.words.clear();
+            for (int i = 0; i < validTokens.size(); i++) {
+                double ws = Math.round((s0 + i * step) * 1000.0) / 1000.0;
+                double we = Math.round((s0 + (i + 1) * step) * 1000.0) / 1000.0;
+                this.words.add(new WordTiming(validTokens.get(i), ws, we));
+            }
+        }
 
         public int getSpeakerIndex() {
             if (speaker == null || speaker.isBlank()) return 0;
@@ -168,12 +262,31 @@ public class SpeechWorkflowService {
             if (customRoleName != null && !customRoleName.isBlank()) {
                 return customRoleName;
             }
-            return "Locuteur " + (getSpeakerIndex() + 1);
+            if (characterLabel != null && !characterLabel.isBlank()) {
+                return characterLabel;
+            }
+            return "Personnage " + (getSpeakerIndex() + 1);
         }
 
         public TranscriptionSegment copy() {
             TranscriptionSegment clone = new TranscriptionSegment(this.id, this.speaker, this.startSeconds, this.endSeconds, this.text);
             clone.customRoleName = this.customRoleName;
+            clone.sourceText = this.sourceText;
+            clone.characterLabel = this.characterLabel;
+            clone.speakerConfidence = this.speakerConfidence;
+            clone.emotion = this.emotion;
+            clone.register = this.register;
+            clone.syllables = this.syllables;
+            clone.sourceSyllables = this.sourceSyllables;
+            clone.estimatedDuration = this.estimatedDuration;
+            clone.selectedVersion = this.selectedVersion;
+            clone.versionFidele = this.versionFidele;
+            clone.versionDoublage = this.versionDoublage;
+            clone.versionSynchro = this.versionSynchro;
+            clone.versionCourte = this.versionCourte;
+            clone.qualityScore = this.qualityScore;
+            clone.qualityPassed = this.qualityPassed;
+            clone.assignedBand = this.assignedBand;
             if (this.words != null) {
                 for (WordTiming w : this.words) {
                     if (w != null) clone.words.add(new WordTiming(w.word, w.start, w.end));
@@ -373,9 +486,32 @@ public class SpeechWorkflowService {
         String ffmpeg = findFfmpeg();
         if (ffmpeg == null) return false;
 
-        // Extraction 1:1 propre et sans latence (aucun étirement d'échantillons)
+        // 1. Extraction 1:1 recalée sur first_pts=0 et canal principal 0:a:0 (synchronisation absolue avec VLC)
+        ProcessBuilder ptsPb = new ProcessBuilder(
+                ffmpeg, "-threads", "0", "-i", videoFile.getAbsolutePath(),
+                "-map", "0:a:0?",
+                "-vn", "-sn", "-dn", "-af", "aresample=async=1:first_pts=0",
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                outputWav.getAbsolutePath(), "-y"
+        );
+        ptsPb.redirectErrorStream(true);
+        try {
+            Process p0 = ptsPb.start();
+            registerProcess(p0);
+            try (InputStream is = p0.getInputStream()) {
+                is.transferTo(OutputStream.nullOutputStream());
+            }
+            int exit0 = p0.waitFor();
+            unregisterProcess(p0);
+            if (exit0 == 0 && outputWav.exists() && outputWav.length() > 0) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+
+        // 2. Repli extraction directe sans filtre
         ProcessBuilder pb = new ProcessBuilder(
                 ffmpeg, "-threads", "0", "-i", videoFile.getAbsolutePath(),
+                "-map", "0:a:0?",
                 "-vn", "-sn", "-dn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
                 outputWav.getAbsolutePath(), "-y"
         );
@@ -489,9 +625,13 @@ public class SpeechWorkflowService {
 
                 int safeThreads = threadCount > 0 ? threadCount : 4;
                 String langCode = (language != null && !language.isBlank()) ? language.toLowerCase().trim() : "fr";
-                if (langCode.contains("auto")) langCode = "auto";
-                else if (langCode.contains("fr")) langCode = "fr";
-                else if (langCode.contains("en")) langCode = "en";
+                if ((langCode.contains("fr") && langCode.contains("en")) || langCode.contains("auto") || langCode.contains("biling")) {
+                    langCode = "fr+en";
+                } else if (langCode.contains("en") || langCode.contains("ang")) {
+                    langCode = "en";
+                } else {
+                    langCode = "fr";
+                }
 
                 String hw = (hardwareDevice != null && !hardwareDevice.isBlank()) ? hardwareDevice.toLowerCase().trim() : "auto";
                 String devLabel = selectedEngine.equals("gladia") ? "Cloud Gladia API (Solaria)" : (hw.equals("cuda") ? "GPU NVIDIA CUDA" : "CPU Multi-cœurs");
@@ -506,6 +646,7 @@ public class SpeechWorkflowService {
                         "--audio", tempWav.getAbsolutePath(),
                         "--num-speakers", String.valueOf(Math.max(0, numSpeakers)),
                         "--lang", langCode,
+                        "--translate-to", "fr",
                         "--engine", selectedEngine,
                         "--gladia-key", apiKey,
                         "--model", cleanModel,
@@ -560,7 +701,9 @@ public class SpeechWorkflowService {
                             TranscriptionSegment seg = parseSingleSegment(jsonStr);
                             if (seg != null) {
                                 finalStreamedSegments.add(seg);
-                                callback.onSegmentFound(seg);
+                                if (liveSegments.isEmpty()) {
+                                    callback.onSegmentFound(seg);
+                                }
                             }
                         } else if (line.startsWith("INFO:")) {
                             callback.onProgress(-1, line.substring(5).trim());
@@ -634,8 +777,21 @@ public class SpeechWorkflowService {
 
     public static boolean isPromptLeakOrHallucination(String text) {
         if (text == null || text.isBlank()) return true;
-        String clean = text.trim().toLowerCase();
+        String raw = text.trim();
+        // Balises de sous-titrage / audio parasites de Whisper (ex: [Musique], (Music), [Rires], Dialogue anglais...)
+        if (raw.matches("(?i)^[\\[\\(](?:musiques?|music|dialogue(?:\\s+anglais)?|english(?:\\s+dialogue)?|naturel|natural|applaudissements?|applause|rires?|laughter|bruits?|silence|cris?|chuchotements?)[\\]\\)]$")) {
+            return true;
+        }
+        String clean = raw.toLowerCase();
         clean = clean.replaceAll("^[\\p{Punct}\\s]+|[\\p{Punct}\\s]+$", "");
+        if (clean.equals("musique") || clean.equals("musiques") || clean.equals("music")
+                || clean.equals("dialogue anglais") || clean.equals("english dialogue")
+                || clean.equals("naturel") || clean.equals("natural")
+                || clean.equals("applaudissements") || clean.equals("applause")
+                || clean.equals("rires") || clean.equals("laughter")
+                || clean.equals("silence") || clean.equals("bruit") || clean.equals("bruits")) {
+            return true;
+        }
         return clean.equals("transcription") || clean.equals("transcription fidele") || clean.equals("transcription fidèle")
                 || clean.equals("transcription automatique") || clean.equals("transcription whisper") || clean.equals("transcription whisperx")
                 || clean.equals("bande rythmo") || clean.equals("pour bande rythmo") || clean.equals("doublage")
@@ -769,6 +925,68 @@ public class SpeechWorkflowService {
 
             TranscriptionSegment seg = new TranscriptionSegment(id, spk, start, end, text);
 
+            // Extraction des métadonnées d'adaptation doublage, diarisation, émotions et contrôle qualité
+            Matcher srcTextM = Pattern.compile("\"source_text\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (srcTextM.find()) {
+                seg.sourceText = unescape(srcTextM.group(1)).trim();
+            }
+            Matcher charLblM = Pattern.compile("\"character_label\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (charLblM.find()) {
+                seg.characterLabel = unescape(charLblM.group(1)).trim();
+            }
+            Matcher spkConfM = Pattern.compile("\"speaker_confidence\"\\s*:\\s*([0-9.]+)").matcher(jsonStr);
+            if (spkConfM.find()) {
+                seg.speakerConfidence = Double.parseDouble(spkConfM.group(1));
+            }
+            Matcher emoM = Pattern.compile("\"emotion\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (emoM.find()) {
+                seg.emotion = unescape(emoM.group(1)).trim();
+            }
+            Matcher regM = Pattern.compile("\"register\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (regM.find()) {
+                seg.register = unescape(regM.group(1)).trim();
+            }
+            Matcher sylM = Pattern.compile("\"syllables\"\\s*:\\s*(\\d+)").matcher(jsonStr);
+            if (sylM.find()) {
+                seg.syllables = Integer.parseInt(sylM.group(1));
+            }
+            Matcher srcSylM = Pattern.compile("\"source_syllables\"\\s*:\\s*(\\d+)").matcher(jsonStr);
+            if (srcSylM.find()) {
+                seg.sourceSyllables = Integer.parseInt(srcSylM.group(1));
+            }
+            Matcher estDurM = Pattern.compile("\"estimated_duration\"\\s*:\\s*([0-9.]+)").matcher(jsonStr);
+            if (estDurM.find()) {
+                seg.estimatedDuration = Double.parseDouble(estDurM.group(1));
+            }
+            Matcher selVerM = Pattern.compile("\"selected_version\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (selVerM.find()) {
+                seg.selectedVersion = normalizeVersionKey(unescape(selVerM.group(1)).trim());
+            }
+            Matcher vFidM = Pattern.compile("\"version_fidele\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (vFidM.find()) {
+                seg.versionFidele = unescape(vFidM.group(1)).trim();
+            }
+            Matcher vDoubM = Pattern.compile("\"version_doublage\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (vDoubM.find()) {
+                seg.versionDoublage = unescape(vDoubM.group(1)).trim();
+            }
+            Matcher vSyncM = Pattern.compile("\"version_synchro\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (vSyncM.find()) {
+                seg.versionSynchro = unescape(vSyncM.group(1)).trim();
+            }
+            Matcher vCourtM = Pattern.compile("\"version_courte\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(jsonStr);
+            if (vCourtM.find()) {
+                seg.versionCourte = unescape(vCourtM.group(1)).trim();
+            }
+            Matcher qScoreM = Pattern.compile("\"quality_score\"\\s*:\\s*([0-9.]+)").matcher(jsonStr);
+            if (qScoreM.find()) {
+                seg.qualityScore = Double.parseDouble(qScoreM.group(1));
+            }
+            Matcher qPassM = Pattern.compile("\"quality_passed\"\\s*:\\s*(true|false)").matcher(jsonStr);
+            if (qPassM.find()) {
+                seg.qualityPassed = Boolean.parseBoolean(qPassM.group(1));
+            }
+
             // Extraction des mots unitaires (word timestamps)
             int wordsIdx = jsonStr.indexOf("\"words\"");
             if (wordsIdx != -1) {
@@ -823,11 +1041,15 @@ public class SpeechWorkflowService {
 
             if (!seg.words.isEmpty()) {
                 double firstWordStart = seg.words.get(0).start;
-                seg.startSeconds = (start > 0.0) ? start : firstWordStart;
+                seg.startSeconds = snapTenth((start > 0.0) ? start : firstWordStart);
                 seg.words.get(0).start = seg.startSeconds;
                 double lastWordEnd = seg.words.get(seg.words.size() - 1).end;
-                seg.endSeconds = (end > seg.startSeconds) ? end : Math.max(seg.startSeconds + 0.15, lastWordEnd);
+                double rawEnd = (end > seg.startSeconds) ? end : Math.max(seg.startSeconds + MIN_PHRASE_DUR_SEC, lastWordEnd);
+                seg.endSeconds = Math.max(snapTenth(seg.startSeconds + MIN_PHRASE_DUR_SEC), snapTenth(rawEnd));
                 seg.words.get(seg.words.size() - 1).end = Math.min(lastWordEnd, seg.endSeconds);
+            } else {
+                seg.startSeconds = snapTenth(Math.max(0.0, seg.startSeconds));
+                seg.endSeconds = Math.max(snapTenth(seg.startSeconds + MIN_PHRASE_DUR_SEC), snapTenth(seg.endSeconds));
             }
 
             // Extraction des séparateurs rythmiques internes (INNER)
@@ -844,7 +1066,7 @@ public class SpeechWorkflowService {
                             Matcher tM = Pattern.compile("\"time\"\\s*:\\s*([0-9.]+)").matcher(objBody);
                             Matcher sM = Pattern.compile("\"split_index\"\\s*:\\s*(\\d+)").matcher(objBody);
                             if (tM.find() && sM.find()) {
-                                double sTime = Double.parseDouble(tM.group(1));
+                                double sTime = snapTenth(Double.parseDouble(tM.group(1)));
                                 int sIdx = Integer.parseInt(sM.group(1));
                                 seg.separators.add(new RhythmicSeparator(sTime, sIdx));
                             }
@@ -988,6 +1210,129 @@ public class SpeechWorkflowService {
     private static String unescape(String s) {
         if (s == null) return "";
         return s.replace("\\\\", "\u0000").replace("\\\"", "\"").replace("\\n", "\n").replace("\u0000", "\\");
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "");
+    }
+
+    public static String normalizeVersionKey(String versionKey) {
+        if (versionKey == null) return "synchro";
+        String low = versionKey.toLowerCase(Locale.ROOT).trim();
+        if (low.contains("fidele") || low.contains("fidèle") || low.equals("v1")) return "fidele";
+        if (low.contains("doublage") || low.equals("v2")) return "doublage";
+        if (low.contains("courte") || low.equals("v4")) return "courte";
+        return "synchro";
+    }
+
+    /**
+     * Estime le nombre de syllabes phonétiques prononcées à l'oral en français (hors balises BO/BF).
+     */
+    public static int estimateFrenchSyllables(String text) {
+        if (text == null || text.isBlank()) return 0;
+        String cleaned = text.replaceAll("(?i)\\((?:BO|BF|Rire|Soupir|Cri|Toux|Silence)\\)|\\[[^\\]]*\\]", " ").trim();
+        if (cleaned.isEmpty()) return 0;
+        Matcher wordM = Pattern.compile("[\\p{L}]+(?:'[\\p{L}]+)?|\\d+").matcher(cleaned);
+        Pattern vowelGroups = Pattern.compile(
+                "(?i)(?:eau|oient|aient|eoi|oui|oue|iai|ieu|iou|oeu|œu|ai|ei|au|eu|ou|oi|ui|oe|œ|ae|æ|ay|ey|oy|uy|[aàâäeéèêëiîïoôöuùûüyÿ])"
+        );
+        int total = 0;
+        boolean anyWord = false;
+        while (wordM.find()) {
+            anyWord = true;
+            String w = wordM.group().toLowerCase(Locale.ROOT);
+            if (w.matches("\\d+")) {
+                total += Math.max(1, (w.length() + 1) / 2);
+                continue;
+            }
+            if (w.contains("'")) {
+                String[] parts = w.split("'");
+                if (parts.length >= 2 && parts[0].length() <= 2) {
+                    w = parts[parts.length - 1];
+                }
+            }
+            if (w.length() > 3) {
+                if (w.endsWith("aient") || w.endsWith("oient")) {
+                    w = w.substring(0, w.length() - 5) + "ai";
+                } else if (w.endsWith("ent") && !w.endsWith("ment") && !w.endsWith("cent") && !w.endsWith("vent") && !w.endsWith("dent") && !w.endsWith("lent")) {
+                    w = w.substring(0, w.length() - 3);
+                } else if (w.endsWith("es")) {
+                    w = w.substring(0, w.length() - 2);
+                } else if (w.endsWith("e") && !w.endsWith("ée") && !w.endsWith("ie") && !w.endsWith("ue")) {
+                    w = w.substring(0, w.length() - 1);
+                }
+            }
+            if (w.length() >= 6 && w.contains("ement")) {
+                w = w.replace("ement", "ment");
+            }
+            Matcher vm = vowelGroups.matcher(w);
+            int wSyl = 0;
+            while (vm.find()) wSyl++;
+            total += Math.max(1, wSyl);
+        }
+        return anyWord ? Math.max(1, total) : 0;
+    }
+
+    /**
+     * Enregistre dans whisperx_engine/adaptation_memory.json une correction ou un choix de version
+     * effectué par l'utilisateur afin que le système apprenne ses préférences de doublage (Section 11).
+     */
+    public static synchronized void recordUserAdaptationPreference(
+            String sourceText,
+            String previousFrText,
+            String correctedFrText,
+            String selectedVersion
+    ) {
+        if (correctedFrText == null || correctedFrText.isBlank()) return;
+        try {
+            File memFile = new File("whisperx_engine/adaptation_memory.json");
+            String normVer = normalizeVersionKey(selectedVersion);
+            String srcKey = (sourceText != null)
+                    ? sourceText.replaceAll("(?i)\\((?:BO|BF)\\)", "").toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim()
+                    : "";
+
+            // Appel léger au module Python d'apprentissage si disponible, sinon sauvegarde JSON directe
+            Map<String, String> learned = new LinkedHashMap<>();
+            if (memFile.exists()) {
+                String existing = Files.readString(memFile.toPath(), StandardCharsets.UTF_8);
+                int ltIdx = existing.indexOf("\"learned_translations\"");
+                if (ltIdx != -1) {
+                    int bStart = existing.indexOf('{', ltIdx);
+                    int bEnd = existing.indexOf('}', bStart);
+                    if (bStart != -1 && bEnd != -1) {
+                        String body = existing.substring(bStart + 1, bEnd);
+                        Matcher kvM = Pattern.compile("\"((?:\\\\\"|[^\"])*)\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"").matcher(body);
+                        while (kvM.find()) {
+                            learned.put(unescape(kvM.group(1)), unescape(kvM.group(2)));
+                        }
+                    }
+                }
+            }
+            if (!srcKey.isEmpty()) {
+                learned.put(srcKey, correctedFrText.trim());
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\n");
+            sb.append("  \"version\": 1,\n");
+            sb.append("  \"last_selected_version\": \"").append(escapeJson(normVer)).append("\",\n");
+            sb.append("  \"learned_translations\": {\n");
+            int idx = 0;
+            for (Map.Entry<String, String> entry : learned.entrySet()) {
+                sb.append("    \"").append(escapeJson(entry.getKey())).append("\": \"")
+                  .append(escapeJson(entry.getValue())).append("\"");
+                if (++idx < learned.size()) sb.append(",");
+                sb.append("\n");
+            }
+            sb.append("  }\n");
+            sb.append("}\n");
+
+            if (memFile.getParentFile() != null) {
+                memFile.getParentFile().mkdirs();
+            }
+            Files.writeString(memFile.toPath(), sb.toString(), StandardCharsets.UTF_8);
+        } catch (Exception ignored) {}
     }
 
     private synchronized void registerProcess(Process p) {

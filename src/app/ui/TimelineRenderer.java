@@ -1462,10 +1462,10 @@ public class TimelineRenderer {
                         int arrowH = Math.max(14, (int) Math.round(bandHeight * 0.38));
                         if (startImg != null) {
                             double aspect = (double) startImg.getWidth() / Math.max(1, startImg.getHeight());
-                            double imgWidth = imgHeight * aspect;
-                            int imgX = (int) Math.round(sx - imgWidth / 2.0);
-                            int imgY = bandTop + bandHeight - 4;
-                            g2.drawImage(startImg, imgX, imgY, (int) Math.round(imgWidth), (int) Math.round(imgHeight), null);
+                            double imgWidth = arrowH * aspect;
+                            int imgX = (int) Math.round(drawSx - imgWidth / 2.0);
+                            int imgY = bandTop + bandHeight - arrowH - 4;
+                            g2.drawImage(startImg, imgX, imgY, (int) Math.round(imgWidth), arrowH, null);
                         } else {
                             int isx = (int) Math.round(drawSx);
                             int itriW = (int) Math.round(Math.max(8.0, arrowH * 0.60));
@@ -1498,10 +1498,10 @@ public class TimelineRenderer {
                         int arrowH = Math.max(14, (int) Math.round(bandHeight * 0.38));
                         if (endImg != null) {
                             double aspect = (double) endImg.getWidth() / Math.max(1, endImg.getHeight());
-                            double imgWidth = imgHeight * aspect;
-                            int imgX = (int) Math.round(sx - imgWidth / 2.0);
-                            int imgY = bandTop + bandHeight - 4;
-                            g2.drawImage(endImg, imgX, imgY, (int) Math.round(imgWidth), (int) Math.round(imgHeight), null);
+                            double imgWidth = arrowH * aspect;
+                            int imgX = (int) Math.round(drawSx - imgWidth / 2.0);
+                            int imgY = bandTop + bandHeight - arrowH - 4;
+                            g2.drawImage(endImg, imgX, imgY, (int) Math.round(imgWidth), arrowH, null);
                         } else {
                             int isx = (int) Math.round(drawSx);
                             int itriW = (int) Math.round(Math.max(8.0, arrowH * 0.60));
@@ -1513,7 +1513,31 @@ public class TimelineRenderer {
                         }
                     }
                     case INNER -> {
-                        BufferedImage sepImg = getSepImage();
+                        if (mark.signType == SeparatorMark.SignType.PLAN_CUT) {
+                            // Ignoré : les changements de plan sont exclusivement matérialisés par la grande barre verticale
+                            continue;
+                        }
+                        // Le repère de début de phrase est EXCLUSIVEMENT la flèche verte :
+                        // Ne jamais dessiner de séparateur intérieur superposé ou adjacent (<= 6px) à la flèche START ou END
+                        boolean overlapsBoundary = false;
+                        for (int k = Math.max(0, i - 2); k <= Math.min(list.size() - 1, i + 2); k++) {
+                            SeparatorMark other = list.get(k);
+                            if (other != mark && (other.type == SeparatorMark.Type.START || other.type == SeparatorMark.Type.END) && Math.abs(other.x - mark.x) <= 6) {
+                                overlapsBoundary = true;
+                                break;
+                            }
+                        }
+                        if (overlapsBoundary) {
+                            continue;
+                        }
+
+                        if (i > 0) {
+                            SeparatorMark prevMark = list.get(i - 1);
+                            if (prevMark.type == SeparatorMark.Type.INNER && Math.abs(prevMark.x - mark.x) < 3) {
+                                // Doublon strict identique
+                                continue;
+                            }
+                        }
                         Color sepCol = customization.timelineSeparator;
                         String badge = null;
                         if (mark.signType == SeparatorMark.SignType.FVR) {
@@ -1535,16 +1559,11 @@ public class TimelineRenderer {
 
                         int isx = (int) Math.round(sx);
                         int idotR = (int) Math.round(dotR);
-                        if (sepImg != null) {
-                            double imgHeight = Math.max(14.0, bandHeight * 0.60);
-                            double aspect = (double) sepImg.getWidth() / Math.max(1, sepImg.getHeight());
-                            double imgWidth = imgHeight * aspect;
-                            int imgX = (int) Math.round(sx - imgWidth / 2.0);
-                            int imgY = bandTop + bandHeight - 7;
-                            g2.drawImage(sepImg, imgX, imgY, (int) Math.round(imgWidth),
-                                    (int) Math.round(imgHeight), null);
-                        }
-                        
+                        g2.setColor(sepCol);
+                        g2.drawLine(isx, bandTop, isx, bandTop + bandHeight);
+                        g2.fillOval(isx - idotR, bandMid - idotR, idotR * 2, idotR * 2);
+                        g2.setColor(new Color(30, 30, 30));
+                        g2.drawOval(isx - idotR, bandMid - idotR, idotR * 2, idotR * 2);
 
                         if (badge != null) {
                             Font badgeFont = getBadgeFont(bandHeight);
@@ -1731,36 +1750,6 @@ public class TimelineRenderer {
         }
         endImageLoaded = true;
         return endImage;
-    }
-    private static BufferedImage sepImage;
-    private static boolean sepImageLoaded = false;
-
-    private static BufferedImage getSepImage() {
-        if (sepImageLoaded) return sepImage;
-        try {
-            BufferedImage raw = null;
-            java.net.URL url = TimelineRenderer.class.getResource("/images/Sep.png");
-            if (url != null) {
-                raw = ImageIO.read(url);
-            } else {
-                File f = new File("src/images/Sep.png");
-                if (f.exists()) {
-                    raw = ImageIO.read(f);
-                } else {
-                    f = new File("images/Sep.png");
-                    if (f.exists()) {
-                        raw = ImageIO.read(f);
-                    }
-                }
-            }
-            if (raw != null) {
-                sepImage = raw;
-            }
-        } catch (Exception e) {
-            sepImage = null;
-        }
-        sepImageLoaded = true;
-        return sepImage;
     }
 
     /**
