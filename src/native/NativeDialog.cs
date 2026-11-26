@@ -2,11 +2,20 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: AssemblyTitle("OmeRyth Native Dialog")]
+[assembly: AssemblyDescription("Explorateur natif de fichiers pour OmeRyth")]
+[assembly: AssemblyProduct("OmeRyth")]
+[assembly: AssemblyCompany("OmeRyth Studio")]
+[assembly: AssemblyCopyright("Copyright (C) 2026 OmeRyth Studio")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 class Program
 {

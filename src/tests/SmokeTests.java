@@ -1,6 +1,7 @@
 package tests;
 
 import app.MainFenetre;
+import app.services.LearningRewardService;
 import app.services.SpeechWorkflowService;
 import app.ui.AutoTranscriptionTestDialog;
 import app.ui.DetxManager;
@@ -16,6 +17,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Suite de tests de validation complète et ultra-rapide (< 1.5s) d'OmeRyth.
@@ -52,12 +54,15 @@ public class SmokeTests {
             testSeparatorsAndWordManagement();
             testDetxExportImport();
             testSpeechWorkflowSegmentAndGladia();
+            testLearningRewardSystem();
+            testVoiceSeparationEngines();
 
             long elapsed = System.currentTimeMillis() - startTime;
             System.out.println("======================================================================");
             System.out.println(" RÉSULTAT FINAL : " + testsPassed + " / " + testsTotal + " TESTS RÉUSSIS en " + elapsed + " ms !");
             System.out.println(" TOUTES LES FONCTIONNALITÉS DE L'APPLICATION SONT 100% OPÉRATIONNELLES !");
             System.out.println("======================================================================");
+            System.exit(0);
         } catch (Throwable t) {
             System.err.println("ÉCHEC D'UN TEST CRITIQUE : " + t.getMessage());
             t.printStackTrace();
@@ -242,6 +247,41 @@ public class SmokeTests {
         assertTrue("SPEAKER_00".equals(segsShared.get(0).speaker), "L'identité de SPEAKER_00 ne doit jamais être écrasée");
         assertTrue("SPEAKER_01".equals(segsShared.get(1).speaker), "L'identité de SPEAKER_01 ne doit jamais être écrasée");
         assertTrue("SPEAKER_02".equals(segsShared.get(2).speaker), "L'identité de SPEAKER_02 ne doit jamais être écrasée");
+
+        // Cas C : Règle de 1 seconde entre Perso 1 et Perso 2, puis retour sur Bande 1 après > 1s
+        List<SpeechWorkflowService.TranscriptionSegment> segs1Sec = new ArrayList<>();
+        segs1Sec.add(new SpeechWorkflowService.TranscriptionSegment(1, "SPEAKER_00", 1.0, 2.5, "Tu t'es amusé au royaume de Heart ?"));
+        segs1Sec.add(new SpeechWorkflowService.TranscriptionSegment(2, "SPEAKER_01", 3.0, 4.0, "Euh ouais")); // 0.5s <= 1.0s -> Bande 2
+        segs1Sec.add(new SpeechWorkflowService.TranscriptionSegment(3, "SPEAKER_01", 5.5, 7.0, "C'était incroyable")); // 1.5s > 1.0s -> Retour Bande 1
+        AutoTranscriptionTestDialog.assignDynamicBands(segs1Sec, 0, 4, false);
+        assertTrue(segs1Sec.get(0).assignedBand == 0, "Règle 1s : Perso 1 sur Bande 1 (0)");
+        assertTrue(segs1Sec.get(1).assignedBand == 1, "Règle 1s : Perso 2 parle 0.5s (<= 1s) après Perso 1 -> Bande 2 (1)");
+        assertTrue(segs1Sec.get(2).assignedBand == 0, "Règle 1s : Délai > 1s (1.5s) -> retour automatique sur Bande 1 (0)");
+
+        // Cas D : 7 personnages qui parlent avec > 1s d'intervalle -> tout tient sur 1 seule bande (aucune bande vide créée !)
+        List<SpeechWorkflowService.TranscriptionSegment> sevenSpeakers = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            double start = i * 3.0;
+            double end = start + 1.5; // gap = 1.5s > 1.0s
+            sevenSpeakers.add(new SpeechWorkflowService.TranscriptionSegment(i + 1, String.format("SPEAKER_%02d", i), start, end, "Réplique personnage " + (i + 1)));
+        }
+        TimelinePanel compactTimeline = new TimelinePanel();
+        ArrayList<Role> compactRoles = new ArrayList<>();
+        int maxBand7 = MainFenetre.importerTranscriptionDansTimeline(sevenSpeakers, 0, compactTimeline, compactRoles);
+        assertTrue(maxBand7 == 0 && compactTimeline.getBandCount() == 1,
+                "7 personnages posables sur 1 seule bande (> 1s d'écart) ne doivent créer qu'1 seule bande (et non 7)");
+        assertTrue(compactRoles.size() == 7, "Les 7 personnages doivent conserver leurs 7 rôles et couleurs distincts sur la Bande 1");
+
+        // Cas E : Réparation du vol de complément en fin de réplique ("... au royaume de" + "heart ouais")
+        List<SpeechWorkflowService.TranscriptionSegment> stolenTurn = new ArrayList<>();
+        stolenTurn.add(new SpeechWorkflowService.TranscriptionSegment(1, "SPEAKER_00", 1.0, 2.6, "Tu t'es amusé au royaume de"));
+        stolenTurn.add(new SpeechWorkflowService.TranscriptionSegment(2, "SPEAKER_01", 2.7, 3.6, "heart ouais"));
+        List<SpeechWorkflowService.TranscriptionSegment> fixedTurn = SpeechWorkflowService.sanitizeAndMergeCompoundWords(stolenTurn);
+        assertTrue(fixedTurn.size() == 2, "Le dialogue réparé doit conserver les 2 tours de parole");
+        assertTrue(fixedTurn.get(0).getText().toLowerCase().endsWith("royaume de heart"),
+                "Le complément 'heart' doit être rattaché à 'Tu t'es amusé au royaume de' : " + fixedTurn.get(0).getText());
+        assertTrue("Ouais".equalsIgnoreCase(fixedTurn.get(1).getText()),
+                "La réplique du Perso 2 doit devenir 'Ouais' : " + fixedTurn.get(1).getText());
     }
 
     // 8. SÉPARATEURS RYTHMIQUES & GESTION DES MOTS
@@ -304,9 +344,13 @@ public class SmokeTests {
         seg.selectAdaptationVersion("courte");
         assertTrue("Tu me dis que c'est toi ?".equals(seg.getText()), "Bascule vers Version 4 Courte réussie");
 
-        // Vérification de la configuration Gladia v2 (Solaria-1)
+        // Vérification de la configuration Gladia v2 (Solaria-1) & normalisation des modèles Whisper
         SpeechWorkflowService svc = new SpeechWorkflowService();
         assertTrue(svc != null, "SpeechWorkflowService doit être instancié sans blocage");
+        assertTrue("medium".equals(SpeechWorkflowService.normalizeWhisperModel("medium")), "normalizeWhisperModel doit conserver medium");
+        assertTrue("medium".equals(SpeechWorkflowService.normalizeWhisperModel("large-v3-turbo")), "normalizeWhisperModel doit verrouiller sur le modèle léger medium");
+        assertTrue("small".equals(SpeechWorkflowService.normalizeWhisperModel("small")), "normalizeWhisperModel doit supporter small");
+        assertTrue("medium".equals(SpeechWorkflowService.normalizeWhisperModel(null)), "normalizeWhisperModel(null) doit rebasculer sur medium");
 
         // 11. Test Diarisation & Répartition dynamique des personnages (sans collapse sur Personnage 1)
         List<SpeechWorkflowService.TranscriptionSegment> multiSegs = new ArrayList<>();
@@ -335,5 +379,93 @@ public class SmokeTests {
 
         ArrayList<SeparatorMark> bandSeps = sepTimeline.getTextManager().getBandSeparators().get(0);
         assertTrue(bandSeps != null && bandSeps.size() >= 4, "START, END et les séparateurs expressifs après 'Et' et 'tu' doivent être importés");
+
+        // 12b. Test Préservation verbatim des bégaiements/répétitions et filtrage des boucles dégénérées
+        assertTrue("Comme comme je l'entends".equals(SpeechWorkflowService.cleanRepetitiveWordLoops("Comme comme je l'entends")),
+                "cleanRepetitiveWordLoops doit préserver le bégaiement 2x 'Comme comme je l'entends'");
+        assertTrue("Je je je sais pas".equals(SpeechWorkflowService.cleanRepetitiveWordLoops("Je je je sais pas")),
+                "cleanRepetitiveWordLoops doit préserver le bégaiement 3x 'Je je je sais pas'");
+        assertTrue("Non non non non !".equals(SpeechWorkflowService.cleanRepetitiveWordLoops("Non non non non !")),
+                "cleanRepetitiveWordLoops doit préserver les répétitions expressives 4x");
+        assertTrue("aller".equalsIgnoreCase(SpeechWorkflowService.cleanRepetitiveWordLoops("aller aller aller aller aller aller aller")),
+                "cleanRepetitiveWordLoops doit toujours nettoyer une boucle d'hallucination dégénérée >= 7x");
+    }
+
+    // 13. SYSTÈME D'APPRENTISSAGE PAR RÉCOMPENSE, 13 CATÉGORIES D'ERREURS & SCORES PAR COMPOSANT
+    private static void testLearningRewardSystem() {
+        System.out.println("\n--- 13. Test Apprentissage par Récompense & Mémoire Locale IA ---");
+        LearningRewardService service = LearningRewardService.getInstance();
+        service.resetMemory();
+
+        // 13 Catégories d'erreurs
+        assertTrue(LearningRewardService.ERROR_CATEGORIES.length == 13, "Le système doit proposer exactement 13 catégories d'erreurs");
+
+        // Scores de départ des 6 composants
+        Map<String, Double> initScores = service.getComponentScores();
+        assertTrue(initScores.size() == 6, "6 composants indépendants doivent avoir leurs propres scores");
+        assertTrue(initScores.get(LearningRewardService.COMP_STT) >= 80.0, "Score STT initial doit être >= 80");
+        assertTrue(initScores.get(LearningRewardService.COMP_TRAD) >= 80.0, "Score Traduction initial doit être >= 80");
+        assertTrue(initScores.get(LearningRewardService.COMP_DOUB) >= 80.0, "Score Doublage initial doit être >= 80");
+        assertTrue(initScores.get(LearningRewardService.COMP_SEG) >= 80.0, "Score Segmentation initial doit être >= 80");
+        assertTrue(initScores.get(LearningRewardService.COMP_DIAR) >= 80.0, "Score Diarisation initial doit être >= 80");
+        assertTrue(initScores.get(LearningRewardService.COMP_SYNC) >= 80.0, "Score Synchronisation initial doit être >= 80");
+
+        // Récompense positive
+        SpeechWorkflowService.TranscriptionSegment seg =
+                new SpeechWorkflowService.TranscriptionSegment(101, "SPEAKER_00", 2.0, 4.0, "Le prochain grand méchant.");
+        seg.sourceText = "The next big bad.";
+        service.recordPositiveReward(seg);
+        assertTrue(service.getTotals().get("positive_rewards") == 1, "Compteur de validations positives doit être à 1");
+
+        // Récompense négative avec ciblage d'erreur
+        double sttBefore = service.getComponentScores().get(LearningRewardService.COMP_STT);
+        double tradBefore = service.getComponentScores().get(LearningRewardService.COMP_TRAD);
+        service.recordNegativeReward(seg, "Mauvaise traduction", "Préférer méchant à bad");
+        assertTrue(service.getTotals().get("negative_rewards") == 1, "Compteur de signalements négatifs doit être à 1");
+        assertTrue(service.getErrorCategories().get("Mauvaise traduction") == 1, "Catégorie 'Mauvaise traduction' doit être incrémentée");
+        assertTrue(service.getComponentScores().get(LearningRewardService.COMP_TRAD) < tradBefore, "Score Traduction doit baisser");
+        assertTrue(service.getComponentScores().get(LearningRewardService.COMP_STT) == sttBefore, "Score STT ne doit PAS baisser suite à une erreur de traduction");
+
+        // Apprentissage par correction manuelle
+        service.recordManualCorrection(seg, "Le prochain gros homme", "Le prochain grand méchant");
+        assertTrue(service.getTotals().get("manual_corrections") == 1, "Compteur de corrections manuelles doit être à 1");
+        assertTrue(!service.getReferenceExamples().isEmpty(), "L'exemple de référence doit être mémorisé");
+        assertTrue("Le prochain grand méchant".equals(service.getReferenceExamples().get(0).get("target_fr")), "La cible validée doit être enregistrée");
+
+        // Persistance sur disque dans learning_memory.json
+        File memFile = new File("learning_memory.json");
+        assertTrue(memFile.exists() && memFile.length() > 50, "Le fichier local learning_memory.json doit être persisté");
+
+        service.loadMemory();
+        assertTrue(service.getTotals().get("positive_rewards") == 1, "Le rechargement de mémoire doit restituer les validations");
+        assertTrue(service.getTotals().get("manual_corrections") == 1, "Le rechargement de mémoire doit restituer les corrections");
+    }
+
+    private static void testVoiceSeparationEngines() {
+        System.out.println("\n--- 14. Test Moteurs de Séparation Vocale (Demucs, Meta SAM-Audio & BS-RoFormer) ---");
+        app.ui.ExportVideoDialog.ExportConfig config = new app.ui.ExportVideoDialog.ExportConfig();
+        assertTrue("DEMUCS".equals(config.voiceSeparationEngine), "Le moteur par défaut doit être DEMUCS");
+        assertTrue("keep all background sound no voices".equals(config.samAudioPrompt), "Le prompt SAM-Audio verrouillé doit être 'keep all background sound no voices'");
+
+        app.services.MediaWorkflowService mediaService = new app.services.MediaWorkflowService();
+        File samScript = mediaService.findSamAudioWorkerScript();
+        assertTrue(samScript != null && samScript.exists(), "Le script sam_audio_worker.py doit être détecté");
+
+        config.voiceSeparationEngine = "SAM_AUDIO";
+        assertTrue("SAM_AUDIO".equals(config.voiceSeparationEngine), "La configuration doit supporter SAM_AUDIO");
+        assertTrue(mediaService.isSamAudioAvailable(), "Le moteur SAM-Audio autonome doit être disponible");
+
+        File bsScript = mediaService.findBsRoformerWorkerScript();
+        assertTrue(bsScript != null && bsScript.exists(), "Le script bs_roformer_worker.py doit être détecté");
+        config.voiceSeparationEngine = "BS_ROFORMER";
+        assertTrue("BS_ROFORMER".equals(config.voiceSeparationEngine), "La configuration doit supporter BS_ROFORMER");
+        assertTrue(mediaService.isBsRoformerAvailable(), "Le moteur BS-RoFormer autonome doit être disponible");
+
+        assertTrue(app.ui.ExportVideoDialog.voiceSeparationEngineToComboIndex("DEMUCS") == 0, "DEMUCS doit mapper vers l'index 0");
+        assertTrue(app.ui.ExportVideoDialog.voiceSeparationEngineToComboIndex("SAM_AUDIO") == 1, "SAM_AUDIO doit mapper vers l'index 1");
+        assertTrue(app.ui.ExportVideoDialog.voiceSeparationEngineToComboIndex("BS_ROFORMER") == 2, "BS_ROFORMER doit mapper vers l'index 2");
+        assertTrue("DEMUCS".equals(app.ui.ExportVideoDialog.comboIndexToVoiceSeparationEngine(0)), "Index 0 -> DEMUCS");
+        assertTrue("SAM_AUDIO".equals(app.ui.ExportVideoDialog.comboIndexToVoiceSeparationEngine(1)), "Index 1 -> SAM_AUDIO");
+        assertTrue("BS_ROFORMER".equals(app.ui.ExportVideoDialog.comboIndexToVoiceSeparationEngine(2)), "Index 2 -> BS_ROFORMER");
     }
 }

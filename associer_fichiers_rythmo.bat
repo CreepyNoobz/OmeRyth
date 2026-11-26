@@ -41,8 +41,8 @@ if exist "%EXE_PATH%" (
 echo 5. Enregistrement dans les extensions utilisateur Windows...
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.rythmo\OpenWithProgids" /v "OmeRyth.Project" /t REG_NONE /f >nul
 
-echo 6. Actualisation du cache d'icones de l'Explorateur Windows...
-powershell -NoProfile -Command "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class S { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int w, int u, IntPtr d1, IntPtr d2); }'; [S]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)" >nul 2>&1
+echo 6. Actualisation des associations Windows...
+rundll32.exe user32.dll,UpdatePerUserSystemParameters >nul 2>&1
 
 echo.
 echo [SUCCES] L'icone du logo OmeRyth est maintenant associee aux fichiers .rythmo !

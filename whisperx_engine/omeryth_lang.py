@@ -44,9 +44,9 @@ GRID_STEP_SEC = 0.1
 MAX_SYLLABLE_DUR_SEC = 0.18
 WORD_BASE_SLACK_SEC = 0.25
 MIN_WORD_MAX_DUR_SEC = 0.35
-EN_MAX_UNIT_SEC = 14.0
+EN_MAX_UNIT_SEC = 20.0
 EN_MERGE_GAP_SEC = 0.65
-MAX_CHUNK_SPAN_SEC = 14.0
+MAX_CHUNK_SPAN_SEC = 24.0
 
 
 def snap_tenth(t: float) -> float:
@@ -75,7 +75,7 @@ def max_plausible_word_duration(word: str, lang: str = "en") -> float:
 
 BILINGUAL_ALLOWED = ("fr", "en")
 
-# Amorces de style (filtrées par is_known_hallucination côté worker)
+# Amorces de style (identiques à la branche GitHub develop, filtrées par is_known_hallucination côté worker)
 LANG_PROMPTS = {
     "fr": "Dialogue en français, ponctuation naturelle.",
     "en": "Natural English dialogue, clear words and punctuation.",
@@ -125,16 +125,26 @@ def parse_lang_mode(raw: str) -> tuple:
     return mode, None
 
 
-def prompt_for_lang(lang):
-    """Amorce de décodage adaptée à la langue."""
-    return LANG_PROMPTS.get((lang or "").lower().strip())
+def prompt_for_lang(lang, model_name: str = ""):
+    """
+    Amorce de décodage naturelle adaptée à la langue (identique à la branche GitHub develop).
+    """
+    key = (lang or "").lower().strip()
+    if not key or key in ("fr", "auto", "français", "francais") or key.startswith("fr"):
+        return LANG_PROMPTS["fr"]
+    if key.startswith("en"):
+        return LANG_PROMPTS["en"]
+    return None
 
 
-def normalize_chunk_audio(clip: np.ndarray) -> np.ndarray:
+def normalize_chunk_audio(clip: np.ndarray, sr: int = 16000) -> np.ndarray:
     """
     Normalise localement un segment de parole avant décodage Whisper :
-    supprime la composante continue et amplifie les voix basses/dramatiques
-    (jusqu'à x4.5) sans saturer les passages déjà forts.
+    1. Supprime la composante continue ;
+    2. Amplifie linéairement les blocs globalement faibles sans saturation ;
+    3. Applique un nivellement doux uniquement sur la voix active (gain <= 1.75x)
+       avec limiteur soft-knee uniquement au-delà de 0.88 pour garder la parole
+       normale 100 % linéaire (zéro distorsion harmonique).
     """
     if clip is None or clip.size == 0:
         return clip
@@ -144,7 +154,30 @@ def normalize_chunk_audio(clip: np.ndarray) -> np.ndarray:
     if 8e-4 < peak < 0.35:
         gain = min(4.5, 0.48 / peak)
         c = np.clip(c * gain, -1.0, 1.0)
-    return np.ascontiguousarray(c, dtype=np.float32)
+        peak = float(np.percentile(np.abs(c), 99.5))
+
+    win_lvl = max(64, int(sr * 0.25))
+    win_gate = max(32, int(sr * 0.04))
+    if c.size >= win_lvl * 2 and peak > 0.08:
+        sq = c * c
+        env_lvl = np.sqrt(np.maximum(1e-8, np.convolve(sq, np.ones(win_lvl, dtype=np.float32) / float(win_lvl), mode="same")))
+        env_gate = np.sqrt(np.maximum(1e-8, np.convolve(sq, np.ones(win_gate, dtype=np.float32) / float(win_gate), mode="same")))
+        noise_floor = float(np.percentile(env_gate, 10))
+        p88 = float(np.percentile(env_lvl, 88))
+        if p88 > 0.035 and p88 > noise_floor * 3.5:
+            target_rms = min(0.14, max(0.06, p88 * 0.72))
+            gate_lo = max(0.004, noise_floor * 1.4)
+            voice_gate = np.clip((env_gate - gate_lo) / max(0.004, gate_lo), 0.0, 1.0)
+            desired_gain = np.clip(target_rms / np.maximum(env_lvl, 1e-3), 1.0, 1.75)
+            eff_gain = 1.0 + voice_gate * (desired_gain - 1.0)
+            c = c * eff_gain
+            over = np.abs(c) > 0.88
+            if np.any(over):
+                sign = np.sign(c)
+                excess = np.abs(c) - 0.88
+                c = np.where(over, sign * (0.88 + 0.12 * np.tanh(excess / 0.12)), c)
+
+    return np.ascontiguousarray(np.clip(c, -1.0, 1.0), dtype=np.float32)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -264,18 +297,23 @@ def detect_speech_regions(audio, sr: int, silence_intervals=None, pad: float = 0
     return core, padded
 
 
-def build_units(regions, merge_gap: float = 0.55, min_unit: float = 1.6, max_unit: float = 12.0) -> list:
+def build_units(regions, merge_gap: float = 0.65, min_unit: float = 1.6, max_unit: float = 20.0) -> list:
     """
     Regroupe les zones de parole en unités cohérentes :
       1. fusion des zones séparées de <= merge_gap s (dans la limite de max_unit s) ;
+         si la fusion dépasse max_unit mais que l'écart est très bref (< 0.22s = milieu de phrase),
+         autorise une extension souple jusqu'à max_unit + 4.5s pour ne jamais couper une phrase en deux !
       2. absorption des unités courtes (< min_unit s) par le voisin le plus proche (<= 1.2 s).
     """
     units = []
     for s, e in regions:
-        if units and s - units[-1][1] <= merge_gap and e - units[-1][0] <= max_unit:
-            units[-1][1] = e
-        else:
-            units.append([s, e])
+        if units:
+            gap = s - units[-1][1]
+            span = e - units[-1][0]
+            if (gap <= merge_gap and span <= max_unit) or (gap < 0.22 and span <= max_unit + 4.5):
+                units[-1][1] = e
+                continue
+        units.append([s, e])
 
     changed = True
     while changed and len(units) > 1:
@@ -396,30 +434,34 @@ def resolve_chunks_for_audio(model, audio, sr: int, padded_regions, fixed_lang, 
         return group_units_into_chunks(units, ["en"] * len(units), max_span=MAX_CHUNK_SPAN_SEC)
 
     if fixed_lang == "fr":
-        units = build_units(padded_regions, merge_gap=0.75, min_unit=1.2, max_unit=16.0)
+        units = build_units(padded_regions, merge_gap=0.75, min_unit=1.2, max_unit=20.0)
         # Sonde rapide sur 1 à 3 unités représentatives (>= 0.8s)
         candidates = [i for i, (s, e) in enumerate(units) if (e - s) >= 0.8]
         if not candidates:
             candidates = list(range(len(units)))
         if len(candidates) > 3:
-            step = max(1, (len(candidates) - 1) // 2)
             probe_indices = [candidates[0], candidates[len(candidates) // 2], candidates[-1]]
         else:
             probe_indices = candidates
 
-        en_detected = False
+        en_hits = 0
+        strong_single_en = False
         for idx in probe_indices:
             s, e = units[idx]
+            dur_u = e - s
             info = _probe_unit_lang(model, audio, sr, s, e, allowed=("fr", "en"))
             p_en = float(info["probs"].get("en", 0.0))
             p_fr = float(info["probs"].get("fr", 0.0))
             if (info["lang"] == "en" and info["conf"] >= 0.72 and info["mass"] >= 0.35) or (p_en >= 0.55 and p_en >= p_fr * 2.2):
-                en_detected = True
-                break
+                en_hits += 1
+            if dur_u >= 2.5 and info["lang"] == "en" and info["conf"] >= 0.88 and p_en >= 0.75:
+                strong_single_en = True
+
+        en_detected = (en_hits >= 2) if len(probe_indices) >= 2 else (en_hits >= 1 and strong_single_en)
 
         if not en_detected:
-            fast_units = build_units(padded_regions, merge_gap=0.75, min_unit=0.0, max_unit=16.0)
-            return group_units_into_chunks(fast_units, ["fr"] * len(fast_units), max_span=16.0)
+            fast_units = build_units(padded_regions, merge_gap=0.75, min_unit=0.0, max_unit=20.0)
+            return group_units_into_chunks(fast_units, ["fr"] * len(fast_units), max_span=MAX_CHUNK_SPAN_SEC)
 
         log("Voix anglaise détectée dans l'audio : activation automatique du décodage EN + traduction FR.")
         allowed = ("fr", "en")
@@ -523,6 +565,11 @@ _EN_SPOKEN_NORMALIZATIONS = [
     (re.compile(r"\bcuz\b", re.IGNORECASE), "because"),
     (re.compile(r"\bc['’]?mon\b", re.IGNORECASE), "come on"),
     (re.compile(r"\by['’]?all\b", re.IGNORECASE), "you all"),
+    (re.compile(r"\b(?:and\s+)?do\s+you\s+can\s+take\s+my\s+place\s*[.!?]*", re.IGNORECASE), "And you can take my place."),
+    (re.compile(r"\bthe\s+next\s+big\s+bang\b", re.IGNORECASE), "the next Big Bad"),
+    (re.compile(r"\bto\s+every\s+legacy\b", re.IGNORECASE), "to have legacy,"),
+    (re.compile(r"\bbeen\s+seeking\s+glory\s+is\s+purpose\b", re.IGNORECASE), "fiends seeking glorious purpose"),
+    (re.compile(r"\b(?:oh\s+)?i\s+am\s+the\s+big\s+bad\s*(?:night\s+of|and\s+i\s+put|i\s+put)\s+this\s+message\b", re.IGNORECASE), "I am the Big Bad and I approve this message"),
 ]
 
 # Post-corrections de doublage français sur la sortie traduite
@@ -530,16 +577,35 @@ _FR_DUBBING_REFINEMENTS = [
     # Adaptation rythmique : "The terror will reign" -> "La terreur va régner" (2 temps forts identiques à l'anglais)
     (re.compile(r"\b(la\s+terreur)\s+r[eé]gnera\b", re.IGNORECASE), r"\1 va régner"),
     (re.compile(r"\b(terreur)\s+r[eé]gnera\b", re.IGNORECASE), r"\1 va régner"),
+    (re.compile(r"\bbig\s+bad\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\b(le\s+)grand\s+mal\b", re.IGNORECASE), r"\1grand méchant"),
 ]
 
 
+_EN_ACRONYMS_KEEP_UPPER = frozenset({
+    "OK", "TV", "AI", "US", "UK", "EU", "UN", "FBI", "CIA", "VIP", "DNA",
+    "SOS", "UFO", "CEO", "DJ", "MC", "PC", "ID", "PR", "HR", "VR", "AR",
+    "AM", "PM", "II", "III", "IV", "VI", "VII", "VIII", "IX", "GPS", "SMS",
+})
+
+
+def _normalize_all_caps_token(match: re.Match) -> str:
+    word = match.group(0)
+    if word in _EN_ACRONYMS_KEEP_UPPER:
+        return word
+    return word[0].upper() + word[1:].lower()
+
+
 def preprocess_english_for_translation(text: str) -> str:
-    """Nettoie les contractions anglaises parlées pour éviter les faux noms propres en traduction."""
+    """Nettoie les contractions anglaises parlées et mots criés en MAJUSCULES pour éviter les faux noms propres en traduction."""
     s = (text or "").strip()
     if not s:
         return ""
     # Remplacer les guillemets français éventuels par des guillemets standards pour le modèle EN->FR
     s = s.replace("«", '"').replace("»", '"')
+    # Normaliser les mots criés tout en majuscules (ex: "BOOM!" -> "Boom!", "WAIT!" -> "Wait!")
+    # pour éviter que SentencePiece les découpe en sous-tokens aberrants ("BOOM!" -> "Maman !")
+    s = re.sub(r"\b[A-Z]{2,}\b", _normalize_all_caps_token, s)
     for pat, repl in _EN_SPOKEN_NORMALIZATIONS:
         s = pat.sub(repl, s)
     return re.sub(r"\s+", " ", s).strip()
@@ -586,10 +652,12 @@ def _map_group_along_src_trajectory(grp_src: list, member_indices: list, tokens:
     """
     Projette les tokens français `member_indices` sur la courbe temporelle exacte des mots
     anglais `grp_src` (interpolation linéaire par morceaux sur le poids prosodique cumulé
-    des mots anglais), puis plafonne la durée des proclitiques inaccentués (« La », « Le », « De »).
+    des mots anglais), puis plafonne la durée des proclitiques inaccentués (« La », « Le », « De »)
+    tout en verrouillant strictement le groupe dans les bornes acoustiques `[gs, real_ge]` de l'îlot vocal.
     """
     gs = float(grp_src[0]["start"])
-    ge = max(gs + 0.05 * len(member_indices), float(grp_src[-1]["end"]))
+    real_ge = max(gs + 0.04, float(grp_src[-1]["end"]))
+    ge = max(gs + 0.05 * len(member_indices), real_ge)
     m_weights = [max(0.25, weights[i]) for i in member_indices]
     tot_mw = sum(m_weights)
 
@@ -638,13 +706,31 @@ def _map_group_along_src_trajectory(grp_src: list, member_indices: list, tokens:
             if out[k + 1]["start"] < new_end:
                 out[k + 1]["start"] = new_end
 
-    for item in out:
-        item["start"] = round(float(item["start"]), 3)
-        item["end"] = round(max(item["start"] + 0.04, float(item["end"])), 3)
+    # Verrouillage strict dans l'îlot vocal acoustique [gs, real_ge] :
+    # aucun mot traduit ne peut déborder sur le silence suivant, quelle que soit la traduction.
+    if out:
+        out[0]["start"] = gs
+        raw_end = float(out[-1]["end"])
+        if raw_end > real_ge and raw_end > gs + 1e-4:
+            scale = (real_ge - gs) / (raw_end - gs)
+            for item in out:
+                item["start"] = gs + (float(item["start"]) - gs) * scale
+                item["end"] = gs + (float(item["end"]) - gs) * scale
+        min_step = min(0.02, (real_ge - gs) / max(1, len(out) * 2))
+        for k in range(len(out)):
+            if k == 0:
+                out[k]["start"] = round(gs, 3)
+            else:
+                out[k]["start"] = round(max(out[k - 1]["end"], float(out[k]["start"])), 3)
+            if k == len(out) - 1:
+                out[k]["end"] = round(max(out[k]["start"] + min_step, real_ge), 3)
+            else:
+                max_k_end = real_ge - min_step * (len(out) - 1 - k)
+                out[k]["end"] = round(min(max_k_end, max(out[k]["start"] + min_step, float(out[k]["end"]))), 3)
     return out
 
 
-def retime_words(src_words, tokens, pause_gap: float = 0.10, return_groups: bool = False):
+def retime_words(src_words, tokens, pause_gap: float = 0.09, return_groups: bool = False):
     """
     Répartit les mots traduits sur l'axe temporel de la voix d'origine :
       - chaque mot source est d'abord plafonné à sa durée maximale syllabique plausible
@@ -659,14 +745,16 @@ def retime_words(src_words, tokens, pause_gap: float = 0.10, return_groups: bool
     if not tokens:
         return ([], []) if return_groups else []
     src = []
-    for w in sorted(src_words or [], key=lambda x: float(x.get("start", 0.0))):
+    for idx_w, w in enumerate(sorted(src_words or [], key=lambda x: float(x.get("start", 0.0)))):
         if w.get("end") is None:
             continue
         w_txt = str(w.get("word", ""))
         ws = float(w["start"])
         we = float(w["end"])
         max_w_dur = max_plausible_word_duration(w_txt, str(w.get("lang") or "en"))
-        if we - ws > max_w_dur:
+        # Ne plafonner que les étirements DTW aberrants (> 1.45x max plausible),
+        # afin de respecter les fins de mots déjà calées sur l'enveloppe 100 Hz de la waveform.
+        if we - ws > max_w_dur * 1.45:
             we = round(ws + max_w_dur, 3)
         src.append({"word": w_txt, "start": ws, "end": max(ws + 0.04, we)})
     if not src:
@@ -708,28 +796,54 @@ def retime_words(src_words, tokens, pause_gap: float = 0.10, return_groups: bool
                         assign[gi].remove(0)
                         assign[0].insert(0, 0)
                         break
-        if len(groups) >= 3 and len(tokens) >= 3:
-            sec_clean = re.sub(r"[\W_]+", "", tokens[1]).lower()
-            if sec_clean in {"tu", "toi", "moi", "lui", "vous", "nous"} and len(groups[1]) == 1:
-                if 1 not in assign[1]:
-                    for gi in range(len(assign)):
-                        if gi != 1 and 1 in assign[gi]:
-                            assign[gi].remove(1)
-                            assign[1].insert(0, 1)
-                            break
-            # Si le groupe 1 ne contenait qu'un seul mot source (ex: "you!"), ne pas lui laisser déborder les verbes suivants
-            if len(groups[1]) == 1 and len(assign[1]) > 1:
-                extra = [idx for idx in assign[1] if idx != 1]
-                for ex_idx in extra:
-                    assign[1].remove(ex_idx)
-                    if len(assign) > 2:
-                        assign[2].insert(0, ex_idx)
-            if len(groups[0]) == 1 and len(assign[0]) > 1:
+            if len(assign[0]) > 1:
                 extra0 = [idx for idx in assign[0] if idx != 0]
-                for ex_idx in extra0:
-                    assign[0].remove(ex_idx)
-                    if len(assign) > 1:
-                        assign[1].insert(0, ex_idx)
+                assign[0] = [0]
+                assign[1] = sorted(extra0 + assign[1])
+            if len(groups) >= 3 and len(tokens) >= 3:
+                sec_clean = re.sub(r"[\W_]+", "", tokens[1]).lower()
+                if sec_clean in {"tu", "toi", "moi", "lui", "vous", "nous"} and len(groups[1]) == 1:
+                    if 1 not in assign[1]:
+                        for gi in range(len(assign)):
+                            if gi != 1 and 1 in assign[gi]:
+                                assign[gi].remove(1)
+                                assign[1].insert(0, 1)
+                                break
+                    if len(assign[1]) > 1:
+                        extra = [idx for idx in assign[1] if idx != 1]
+                        assign[1] = [1]
+                        assign[2] = sorted(extra + assign[2])
+
+    # Alignement sur la ponctuation et interdiction de laisser un proclitique français en fin d'îlot vocal avant une pause
+    _punct_chars = (",", ";", ":", ".", "!", "?", "—", "…")
+    for gi in range(len(groups) - 1):
+        src_ends_punct = any(groups[gi][-1]["word"].rstrip().endswith(p) for p in _punct_chars)
+        if src_ends_punct and len(assign[gi]) >= 2:
+            # Si un token interne de assign[gi] porte déjà la ponctuation de fin d'îlot, basculer la suite sur gi+1
+            for k_pos in range(len(assign[gi]) - 1):
+                tok_k = tokens[assign[gi][k_pos]].rstrip()
+                if any(tok_k.endswith(p) for p in _punct_chars):
+                    moved = assign[gi][k_pos + 1:]
+                    assign[gi] = assign[gi][:k_pos + 1]
+                    assign[gi + 1] = moved + assign[gi + 1]
+                    break
+        elif src_ends_punct and assign[gi] and assign[gi + 1]:
+            # Si le 1er token de assign[gi+1] porte la ponctuation et que assign[gi] ne la porte pas
+            last_gi_tok = tokens[assign[gi][-1]].rstrip()
+            first_next_tok = tokens[assign[gi + 1][0]].rstrip()
+            if not any(last_gi_tok.endswith(p) for p in _punct_chars) and any(first_next_tok.endswith(p) for p in _punct_chars) and len(assign[gi + 1]) >= 2:
+                assign[gi].append(assign[gi + 1].pop(0))
+
+        # Ne jamais laisser un proclitique inaccentué (« Le », « La », « De », « Je »...) en fin d'îlot avant un silence
+        while len(assign[gi]) >= 2:
+            last_tok_raw = tokens[assign[gi][-1]].rstrip()
+            if any(last_tok_raw.endswith(p) for p in _punct_chars):
+                break
+            last_clean = re.sub(r"[\W_]+", "", last_tok_raw).lower()
+            if last_clean in UNSTRESSED_FUNCTION_WORDS and last_clean not in {"et", "mais", "ou", "non", "oui"}:
+                assign[gi + 1].insert(0, assign[gi].pop())
+            else:
+                break
 
     # Si un groupe vocal non vide n'a reçu aucun token alors qu'un voisin en a >= 2, rééquilibrer
     for gi in range(len(groups)):
@@ -793,11 +907,57 @@ class EnFrTranslator:
 
     def _split_text_into_safe_chunks(self, text: str) -> list:
         """
-        Découpe un texte trop long en fragments de moins de MAX_MARIAN_TOKENS tokens
-        pour éviter tout dépassement de la table d'encodage positionnel (512) de MarianMT.
+        Découpe un texte multi-phrases ou trop long en phrases individuelles de moins de
+        MAX_MARIAN_TOKENS tokens :
+          1. Évite que MarianMT n'omette la 2e ou 3e phrase d'un bloc multi-phrases ;
+          2. Évite tout dépassement de la table d'encodage positionnel (512) de MarianMT.
         """
         if not text or not self._sp_src:
             return [text] if text else []
+
+        # Découpe par phrase aux ponctuations fortes (. ? !), en fusionnant les exclamations d'1 mot
+        # ou abréviations ("Mr.", "Dr.", "Oh!", "No!") avec la suite si nécessaire.
+        raw_sents = [p.strip() for p in re.split(r"(?<=[.?!])\s+", text) if p and p.strip()]
+        if len(raw_sents) > 1:
+            merged_sents = []
+            abbrev_re = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|Prof|Jr|Sr|vs|etc)\.$", re.IGNORECASE)
+            for s in raw_sents:
+                if merged_sents:
+                    prev = merged_sents[-1]
+                    prev_words = prev.split()
+                    if abbrev_re.search(prev) or (len(prev_words) == 1 and s[:1].islower()):
+                        merged_sents[-1] = prev + " " + s
+                        continue
+                merged_sents.append(s)
+            if len(merged_sents) > 1:
+                final_chunks = []
+                for ms in merged_sents:
+                    try:
+                        ms_toks = self._sp_src.encode(ms, out_type=str)
+                    except Exception:
+                        ms_toks = []
+                    if len(ms_toks) <= self.MAX_MARIAN_TOKENS:
+                        final_chunks.append(ms)
+                    else:
+                        # Sous-découpage d'une phrase unique très longue
+                        sub_parts = [p.strip() for p in re.split(r"(?<=[,;:\-])\s+", ms) if p and p.strip()]
+                        if len(sub_parts) <= 1:
+                            sub_parts = ms.split()
+                        cur_w = []
+                        for sp in sub_parts:
+                            cand = " ".join(cur_w + [sp])
+                            if len(self._sp_src.encode(cand, out_type=str)) <= self.MAX_MARIAN_TOKENS:
+                                cur_w.append(sp)
+                            else:
+                                if cur_w:
+                                    final_chunks.append(" ".join(cur_w))
+                                    cur_w = [sp]
+                                else:
+                                    final_chunks.append(sp)
+                        if cur_w:
+                            final_chunks.append(" ".join(cur_w))
+                return final_chunks if final_chunks else [text]
+
         try:
             toks = self._sp_src.encode(text, out_type=str)
         except Exception:

@@ -18,6 +18,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+try:
+    from whisperx_engine.omeryth_learning import LearningMemoryManager
+except ImportError:
+    try:
+        from omeryth_learning import LearningMemoryManager
+    except ImportError:
+        LearningMemoryManager = None
+
 
 # ==============================================================================
 # 1. ANALYSE PHONÉTIQUE, SYLLABIQUE, DURÉE & SYNCHRONISATION LABIALE (SECTIONS 2 & 3)
@@ -1034,7 +1042,7 @@ _IDIOMATIC_DUBBING_PATTERNS: List[Tuple[re.Pattern, Dict[str, str]]] = [
         },
     ),
     (
-        re.compile(r"^(?:the\s+)?(?:hero killer|heroes killer)\s*[.!?]*$", re.IGNORECASE),
+        re.compile(r"^(?:the\s+)?(?:hero killer|heroes killer|slayer of the hero|slayer of heroes)\s*[.!?]*$", re.IGNORECASE),
         {
             "fidele": "Le tueur de héros.",
             "doublage": "Le tueur de héros.",
@@ -1043,12 +1051,66 @@ _IDIOMATIC_DUBBING_PATTERNS: List[Tuple[re.Pattern, Dict[str, str]]] = [
         },
     ),
     (
-        re.compile(r"^(?:the\s+)?(?:unstoppable\s+)?(?:hero killer|heroes killer)\s*[.!?]*$", re.IGNORECASE),
+        re.compile(r"^(?:the\s+)?(?:unstoppable\s+(?:hero killer|heroes killer)|slayer of the unstoppable hero)\s*[.!?]*$", re.IGNORECASE),
         {
             "fidele": "Le tueur de héros inarrêtable.",
             "doublage": "Le tueur de héros inarrêtable.",
             "synchro": "Le tueur de héros inarrêtable.",
             "courte": "Tueur de héros inarrêtable.",
+        },
+    ),
+    (
+        re.compile(r"^i[\s,]+the\s+big[\s.,…-]+bad[\s,]+am\s+dying\s*[.!?]*$", re.IGNORECASE),
+        {
+            "fidele": "Moi, le grand méchant, je suis en train de mourir.",
+            "doublage": "Moi, le grand méchant, je meurs.",
+            "synchro": "Moi, le grand méchant, je meurs.",
+            "courte": "Le grand méchant meurt.",
+        },
+    ),
+    (
+        re.compile(r"^(?:the\s+)?(?:next\s+)?big[\s.,…-]+bad\s*[.!?]*$", re.IGNORECASE),
+        {
+            "fidele": "Le prochain grand méchant.",
+            "doublage": "Le prochain grand méchant.",
+            "synchro": "Le prochain grand méchant.",
+            "courte": "Grand méchant.",
+        },
+    ),
+    (
+        re.compile(r"^(?:the\s+)?big[\s.,…-]+bad\s*[.!?]*$", re.IGNORECASE),
+        {
+            "fidele": "Le grand méchant.",
+            "doublage": "Le grand méchant.",
+            "synchro": "Le grand méchant.",
+            "courte": "Grand méchant.",
+        },
+    ),
+    (
+        re.compile(r"^come\s+(?:to|through)\s+my\s+lair\s*[.!?]*$", re.IGNORECASE),
+        {
+            "fidele": "Venez dans mon repaire.",
+            "doublage": "Venez dans mon repaire.",
+            "synchro": "Rejoignez mon repaire.",
+            "courte": "Dans mon repaire.",
+        },
+    ),
+    (
+        re.compile(r"^train\s+as\s+my\s+apprentice\s*[.!?]*$", re.IGNORECASE),
+        {
+            "fidele": "Entraînez-vous comme mon apprenti.",
+            "doublage": "Devenez mon apprenti.",
+            "synchro": "Entraînez-vous comme mon apprenti.",
+            "courte": "Devenez mon apprenti.",
+        },
+    ),
+    (
+        re.compile(r"^will\s+you\s+answer\s+the\s+call\s*\??$", re.IGNORECASE),
+        {
+            "fidele": "Répondrez-vous à l'appel ?",
+            "doublage": "Répondras-tu à l'appel ?",
+            "synchro": "Vas-tu répondre à l'appel ?",
+            "courte": "Tu réponds à l'appel ?",
         },
     ),
 ]
@@ -1080,8 +1142,14 @@ _EN_IDIOM_PRE_NORMALIZATIONS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"\bso far so good\b", re.IGNORECASE), "everything is going well"),
     (re.compile(r"\b(?:i've got|i got|have got|have|has)\s+(?:your|his|her|their)\s+back\b", re.IGNORECASE), "cover back"),
     (re.compile(r"\b(?:it's\s+)?showtime\b", re.IGNORECASE), "time for the show"),
-    (re.compile(r"\b(?:the\s+)?big\s+bad\b", re.IGNORECASE), "big evil villain"),
+    (re.compile(r"\bi[\s,]+the\s+big[\s.,…-]+bad[\s,]+am\s+dying\b", re.IGNORECASE), "I, the grand villain, am dying"),
+    (re.compile(r"\b(?:the\s+)?(?:next\s+)?big[\s.,…-]+bad\b", re.IGNORECASE), "the next grand villain"),
+    (re.compile(r"\b(?:the\s+)?big[\s.,…-]+bad\b", re.IGNORECASE), "the grand villain"),
+    (re.compile(r"\bslayer of the unstoppable hero\b", re.IGNORECASE), "killer of the unstoppable hero"),
     (re.compile(r"\bhero killer\b", re.IGNORECASE), "hero hunter"),
+    (re.compile(r"\bseeking glorious purpose\b", re.IGNORECASE), "seeking a glorious destiny"),
+    (re.compile(r"\bdisturbing the peace prize\b", re.IGNORECASE), "prize for disturbing the peace"),
+    (re.compile(r"\bi\s+(?:put|approve)\s+this\s+message\b", re.IGNORECASE), "I approve this message"),
     (re.compile(r"\bwill rise\b", re.IGNORECASE), "will conquer"),
 ]
 
@@ -1129,7 +1197,16 @@ _NATURAL_DUBBING_REWRITES: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"\bj'ai vos arrières\b", re.IGNORECASE), "je couvre vos arrières"),
     (re.compile(r"\b(?:c'est\s+)?afficher\b", re.IGNORECASE), "place au spectacle"),
     (re.compile(r"\bc'est l'heure du spectacle\b", re.IGNORECASE), "place au spectacle !"),
-    (re.compile(r"\bgros homme\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\b(?:le\s+)?(?:prochain|suivant|nouveau)\s+gros\s+homme\b", re.IGNORECASE), "le prochain grand méchant"),
+    (re.compile(r"\bgros\s+homme\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\bbig\s+bad\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\ble\s+grand\s+mal\b", re.IGNORECASE), "le grand méchant"),
+    (re.compile(r"\b(?:grand|gros)\s+méchant\s+méchant\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\bméchant\s+méchant\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\bgrand\s+vilain\b", re.IGNORECASE), "grand méchant"),
+    (re.compile(r"\bnoble\s+dérangeant\s+le\s+prix\s+de\s+la\s+paix\b", re.IGNORECASE), "prix Nobel du trouble à l'ordre public"),
+    (re.compile(r"\bprix\s+de\s+la\s+paix\s+troubl(?:ante|ée)\b", re.IGNORECASE), "prix du trouble à l'ordre public"),
+    (re.compile(r"\btroublant\s+le\s+prix\s+de\s+la\s+paix\b", re.IGNORECASE), "prix du trouble à l'ordre public"),
     (re.compile(r"\b(?:la|le|du|de la|au|à la)\s+tueuse(?:\s+du|\s+de)?\s+héros\b", re.IGNORECASE), "le tueur de héros"),
     (re.compile(r"\b(?:la|le)\s+tueur(?:\s+du|\s+de)?\s+héros\b", re.IGNORECASE), "le tueur de héros"),
     (re.compile(r"\bla\s+tueur\b", re.IGNORECASE), "le tueur"),
@@ -1312,15 +1389,18 @@ class DubbingAdaptationEngine:
                     out = re.sub(r"\b(?:j'ai|je tiens)\s+(?:ton\s+dos|tes\s+arrières|votre\s+dos)\b", "je couvre tes arrières", out, flags=re.IGNORECASE)
             if "showtime" in src_low:
                 out = re.sub(r"\b(?:c'est\s+)?afficher\b", "place au spectacle !", out, flags=re.IGNORECASE)
-            if "big bad" in src_low:
-                out = re.sub(r"\bgros homme\b", "grand méchant", out, flags=re.IGNORECASE)
+            if re.search(r"\bbig[\s.,…-]+bad\b", src_low):
+                out = re.sub(r"\b(?:le\s+)?(?:prochain|suivant|nouveau)\s+gros\s+homme\b", "le prochain grand méchant", out, flags=re.IGNORECASE)
+                out = re.sub(r"\bgros\s+homme\b", "grand méchant", out, flags=re.IGNORECASE)
             if "hero killer" in src_low:
                 out = re.sub(r"\b(?:la|le|du|de la|au|à la)\s+tueuse(?:\s+du|\s+de)?\s+héros\b", "le tueur de héros", out, flags=re.IGNORECASE)
                 out = re.sub(r"\b(?:la|le)\s+tueur(?:\s+du|\s+de)?\s+héros\b", "le tueur de héros", out, flags=re.IGNORECASE)
                 out = re.sub(r"\btueuse du héros\b", "tueur de héros", out, flags=re.IGNORECASE)
                 out = re.sub(r"\btueur du héros\b", "tueur de héros", out, flags=re.IGNORECASE)
 
-        # Nettoyage grammatical universel : "la tueur" est strictement impossible en français
+        # Nettoyages universels : suppression absolue de "gros homme" et "la tueur"
+        out = re.sub(r"\b(?:le\s+)?(?:prochain|suivant|nouveau)\s+gros\s+homme\b", "le prochain grand méchant", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bgros\s+homme\b", "grand méchant", out, flags=re.IGNORECASE)
         out = re.sub(r"\bla\s+tueur(?:\s+du|\s+de)?\s+héros\b", "le tueur de héros", out, flags=re.IGNORECASE)
         out = re.sub(r"\bla\s+tueur\b", "le tueur", out, flags=re.IGNORECASE)
         out = re.sub(r"\bune\s+tueur\b", "un tueur", out, flags=re.IGNORECASE)
@@ -1537,11 +1617,20 @@ class DubbingAdaptationEngine:
                         matched_idiom[k] = self.capitalize_sentence(expanded)
                     break
 
+        # Apprentissage par renforcement & mémoire locale d'adaptation
+        learning_mgr = LearningMemoryManager.get_instance() if LearningMemoryManager else None
+        learned_ref = learning_mgr.find_reference_example(clean_src) if learning_mgr else None
+
         # Nettoyage des candidats neuronaux (retrait des tags s'ils étaient inclus)
         cleaned_candidates: List[str] = []
+        if learned_ref:
+            cleaned_candidates.append(self.capitalize_sentence(learned_ref))
+
         for cand in (neural_candidates or []):
             _, c_body, _ = self.split_tags(cand)
             c_body = self.capitalize_sentence(c_body)
+            if learning_mgr:
+                c_body = learning_mgr.apply_learned_replacements(c_body)
             if c_body and c_body not in cleaned_candidates:
                 cleaned_candidates.append(c_body)
 

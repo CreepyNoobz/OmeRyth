@@ -1280,14 +1280,25 @@ public class MainFenetre extends JFrame {
             }
         }
 
-        // Calcul de la bande maximale nécessaire et extension automatique
-        int maxNeededBand = baseTargetBand + maxSpeakerIdx;
+        // S'assurer que l'allocation dynamique compacte (règle 1s) a été appliquée si assignedBand n'est pas défini
+        boolean anyUnassigned = false;
         for (SpeechWorkflowService.TranscriptionSegment seg : segments) {
-            int b = (seg.assignedBand >= 0) ? seg.assignedBand : (baseTargetBand + seg.getSpeakerIndex());
-            maxNeededBand = Math.max(maxNeededBand, b);
+            if (seg != null && seg.assignedBand < 0) {
+                anyUnassigned = true;
+                break;
+            }
         }
-        if (maxNeededBand >= timelinePanel.getBandCount()) {
-            timelinePanel.setBandCount(maxNeededBand + 1);
+        if (anyUnassigned) {
+            app.ui.AutoTranscriptionTestDialog.assignDynamicBands(
+                    segments, baseTargetBand, timelinePanel.getBandCount(), false);
+        }
+
+        // Calcul de la bande maximale RÉELLEMENT utilisée (ne jamais créer de bandes vides inutilisées)
+        int maxNeededBand = baseTargetBand;
+        for (SpeechWorkflowService.TranscriptionSegment seg : segments) {
+            if (seg == null) continue;
+            int b = (seg.assignedBand >= 0) ? seg.assignedBand : baseTargetBand;
+            maxNeededBand = Math.max(maxNeededBand, b);
         }
 
         // Enregistrer un instantané Undo avant toute modification destructive de la timeline
@@ -1298,7 +1309,8 @@ public class MainFenetre extends JFrame {
 
         // Nettoyer les bandes de destination pour éviter tout chevauchement ou doublon lors d'un réimport
         // en conservant précieusement les repères de changement de plan vidéo (PLAN_CUT)
-        for (int b = baseTargetBand; b <= maxNeededBand; b++) {
+        int maxBandToClean = Math.max(maxNeededBand, timelinePanel.getBandCount() - 1);
+        for (int b = baseTargetBand; b <= maxBandToClean; b++) {
             final int targetB = b;
             textManager.getTexts().removeIf(t -> t.band == targetB);
             if (textManager.getBandSeparators().containsKey(targetB)) {
@@ -1306,10 +1318,16 @@ public class MainFenetre extends JFrame {
             }
         }
 
+        // Ajuster exactement le nombre de bandes nécessaires sans jamais laisser de bandes supplémentaires jamais utilisées
+        if (maxNeededBand + 1 != timelinePanel.getBandCount()) {
+            timelinePanel.setBandCount(maxNeededBand + 1);
+        }
+
         // Regrouper les segments par bande
         Map<Integer, java.util.List<SpeechWorkflowService.TranscriptionSegment>> segmentsByBand = new HashMap<>();
         for (SpeechWorkflowService.TranscriptionSegment seg : segments) {
-            int band = (seg.assignedBand >= 0) ? seg.assignedBand : (baseTargetBand + seg.getSpeakerIndex());
+            if (seg == null) continue;
+            int band = (seg.assignedBand >= 0) ? seg.assignedBand : baseTargetBand;
             segmentsByBand.computeIfAbsent(band, k -> new ArrayList<>()).add(seg);
         }
 
@@ -1488,9 +1506,11 @@ public class MainFenetre extends JFrame {
                     int lastSepX = segStartX;
                     int lastSplitIdx = 0;
                     boolean isTranslatedSeg = (seg.sourceText != null && !seg.sourceText.trim().isEmpty());
-                    double minInnerStepSec = isTranslatedSeg ? 0.2 : 0.1;
+                    double minInnerStepSec = 0.1;
 
-                    for (SpeechWorkflowService.RhythmicSeparator rsep : seg.getSeparators()) {
+                    java.util.List<SpeechWorkflowService.RhythmicSeparator> rawSeps = seg.getSeparators();
+                    for (int si = 0; si < rawSeps.size(); si++) {
+                        SpeechWorkflowService.RhythmicSeparator rsep = rawSeps.get(si);
                         double rsepSec = SpeechWorkflowService.snapTenth(rsep.getTime());
                         int splitIdx = rsep.getSplitIndex();
                         // Ne jamais pousser un INNER hors grille par clampGap : s'il est trop proche des bornes
@@ -1500,6 +1520,19 @@ public class MainFenetre extends JFrame {
                         if (rsepSec > SpeechWorkflowService.snapTenth(segEndSec - boundaryMargin)) continue;
                         if (lastSepSec > segStartSec && rsepSec < SpeechWorkflowService.snapTenth(lastSepSec + minInnerStepSec)) continue;
                         if (rsepSec <= lastSepSec || splitIdx <= lastSplitIdx || splitIdx >= txt.length()) continue;
+
+                        // Si ce séparateur ouvre un vrai vide (splitIdx pointe sur l'espace avant le mot suivant),
+                        // vérifier que la 2e barre de fermeture du vide est présente et valide pour ne jamais laisser une barre orpheline.
+                        if (Character.isWhitespace(txt.charAt(splitIdx))) {
+                            if (si + 1 >= rawSeps.size()) continue;
+                            SpeechWorkflowService.RhythmicSeparator nextRsep = rawSeps.get(si + 1);
+                            double nextSec = SpeechWorkflowService.snapTenth(nextRsep.getTime());
+                            int nextSplit = nextRsep.getSplitIndex();
+                            if (nextSplit <= splitIdx || nextSplit >= txt.length()) continue;
+                            if (!txt.substring(splitIdx, nextSplit).trim().isEmpty()) continue;
+                            if (nextSec < SpeechWorkflowService.snapTenth(rsepSec + minInnerStepSec)) continue;
+                            if (nextSec > SpeechWorkflowService.snapTenth(segEndSec - boundaryMargin)) continue;
+                        }
 
                         if (isTranslatedSeg) {
                             String before = txt.substring(0, splitIdx).trim();
@@ -1541,7 +1574,13 @@ public class MainFenetre extends JFrame {
 
     private static boolean isFrenchCliticWord(String word) {
         if (word == null) return false;
-        String clean = word.toLowerCase().trim().replaceAll("^[^a-zà-ÿ0-9'-]+|[^a-zà-ÿ0-9'-]+$", "");
+        String trimmed = word.trim();
+        if (trimmed.isEmpty()) return false;
+        char lastChar = trimmed.charAt(trimmed.length() - 1);
+        if (lastChar == '.' || lastChar == '!' || lastChar == '?' || lastChar == ',' || lastChar == ';' || lastChar == ':' || lastChar == '…') {
+            return false;
+        }
+        String clean = trimmed.toLowerCase().replaceAll("^[^a-zà-ÿ0-9'-]+|[^a-zà-ÿ0-9'-]+$", "");
         // Permettre les pauses expressives/rythmiques après conjonctions et pronoms détachés (ex: "Et | TU | peux...")
         if (clean.equals("et") || clean.equals("tu") || clean.equals("toi") || clean.equals("moi")
                 || clean.equals("mais") || clean.equals("non") || clean.equals("oui") || clean.equals("alors")) {

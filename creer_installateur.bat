@@ -3,7 +3,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo =======================================================
-echo     Création de l'Installateur Autonome OmeRyth
+echo     Creation de l'Installateur Autonome OmeRyth
 echo =======================================================
 echo.
 
@@ -17,27 +17,27 @@ if not exist "%ISCC%" (
     exit /b 1
 )
 
-echo [1/2] Compilation et préparation des sources...
-call build.ps1
+echo [1/2] Compilation et preparation des sources...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1"
 if %errorlevel% neq 0 (
-    echo [ERREUR] Échec de la compilation d'OmeRyth.
+    echo [ERREUR] Echec de la compilation d'OmeRyth.
     pause
     exit /b %errorlevel%
 )
 
 echo.
-echo [2/2] Création de l'installateur Windows (Setup)...
+echo [2/2] Creation de l'installateur Windows (Setup)...
 if not exist dist mkdir dist
 "%ISCC%" /Qp "installer.iss"
 if %errorlevel% neq 0 (
-    echo [ERREUR] Échec de la création de l'installateur.
+    echo [ERREUR] Echec de la creation de l'installateur.
     pause
     exit /b %errorlevel%
 )
 
 echo.
 echo =======================================================
-echo  [SUCCÈS] Installateur généré dans dist\OmeRyth_Setup_v1.2.exe
+echo  [SUCCES] Installateur genere dans dist\
 echo =======================================================
 echo.
 pause

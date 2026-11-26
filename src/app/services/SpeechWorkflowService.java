@@ -164,6 +164,9 @@ public class SpeechWorkflowService {
         public double qualityScore = 90.0;
         public boolean qualityPassed = true;
         public int assignedBand = -1;
+        public String userFeedback = null;
+        public String userFeedbackCategory = null;
+        public String userFeedbackComment = null;
 
         public TranscriptionSegment(int id, String speaker, double startSeconds, double endSeconds, String text) {
             this.id = id;
@@ -568,6 +571,26 @@ public class SpeechWorkflowService {
     }
 
     /**
+     * Normalise un nom de modèle Whisper vers l'ensemble léger de base ("tiny", "base", "small", "medium").
+     */
+    public static String normalizeWhisperModel(String modelName) {
+        if (modelName == null || modelName.isBlank()) {
+            return "medium";
+        }
+        String clean = modelName.toLowerCase().trim();
+        if (clean.contains("base")) {
+            return "base";
+        }
+        if (clean.contains("tiny")) {
+            return "tiny";
+        }
+        if (clean.contains("small")) {
+            return "small";
+        }
+        return "medium";
+    }
+
+    /**
      * Lance la transcription vocale avec sélection du moteur (Whisper local ou Gladia AI Cloud).
      */
     public void transcribe(File videoFile, int numSpeakers, String language, String modelName,
@@ -617,11 +640,7 @@ public class SpeechWorkflowService {
                 String selectedEngine = (engine != null && engine.equalsIgnoreCase("gladia")) ? "gladia" : "whisper";
                 String apiKey = (gladiaApiKey != null && !gladiaApiKey.isBlank()) ? gladiaApiKey.trim() : app.utils.FileUtils.loadGladiaApiKey();
 
-                String cleanModel = (modelName == null || modelName.isBlank()) ? "medium" : modelName.toLowerCase().trim();
-                if (cleanModel.contains("base")) cleanModel = "base";
-                else if (cleanModel.contains("tiny")) cleanModel = "tiny";
-                else if (cleanModel.contains("small")) cleanModel = "small";
-                else cleanModel = "medium";
+                String cleanModel = normalizeWhisperModel(modelName);
 
                 int safeThreads = threadCount > 0 ? threadCount : 4;
                 String langCode = (language != null && !language.isBlank()) ? language.toLowerCase().trim() : "fr";
@@ -635,11 +654,7 @@ public class SpeechWorkflowService {
 
                 String hw = (hardwareDevice != null && !hardwareDevice.isBlank()) ? hardwareDevice.toLowerCase().trim() : "auto";
                 String devLabel = selectedEngine.equals("gladia") ? "Cloud Gladia API (Solaria)" : (hw.equals("cuda") ? "GPU NVIDIA CUDA" : "CPU Multi-cœurs");
-
-                String initMsg = selectedEngine.equals("gladia")
-                        ? "Initialisation Gladia AI (API Cloud)..."
-                        : "Initialisation WhisperX (" + cleanModel.toUpperCase() + " sur " + devLabel + ")...";
-                callback.onProgress(15, initMsg);
+                callback.onProgress(15, selectedEngine.equals("gladia") ? "Initialisation Gladia AI (API Cloud)..." : "Initialisation WhisperX (" + cleanModel.toUpperCase() + " sur " + devLabel + ")...");
 
                 List<String> command = new ArrayList<>(Arrays.asList(
                         python, "-u", workerScript.getAbsolutePath(),
@@ -871,14 +886,14 @@ public class SpeechWorkflowService {
     }
 
     /**
-     * Supprime les boucles d'hallucinations d'un mot répété de façon anormale (ex: "aller aller aller..." ou "aller, aller, aller...")
-     * tout en préservant scrupuleusement les répétitions naturelles en doublage ("oui oui", "non non", "attends attends").
+     * Supprime UNIQUEMENT les boucles d'hallucinations dégénérées d'un mot répété >= 5 fois (ex: "aller aller aller aller aller...")
+     * tout en préservant intégralement les bégaiements et répétitions naturelles ("comme comme je l'entends", "je je je sais", "non non non non").
      */
     public static String cleanRepetitiveWordLoops(String text) {
         if (text == null || text.isBlank()) return text;
         String s = text;
-        // 1. Mots uniques répétés >= 3 fois avec ponctuation ou espaces
-        Pattern wordLoopPat = Pattern.compile("(?i)\\b(\\p{L}{2,})\\b(?:[\\s,.!?;:…—–-]+(?i)\\1\\b){2,}");
+        // 1. Mots uniques répétés >= 5 fois avec ponctuation ou espaces (boucle dégénérée)
+        Pattern wordLoopPat = Pattern.compile("(?i)\\b(\\p{L}{2,})\\b(?:[\\s,.!?;:…—–-]+(?i)\\1\\b){4,}");
         Matcher m = wordLoopPat.matcher(s);
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
@@ -887,17 +902,17 @@ public class SpeechWorkflowService {
             Matcher countM = Pattern.compile("(?i)\\b" + Pattern.quote(word) + "\\b").matcher(matched);
             int count = 0;
             while (countM.find()) count++;
-            if (count >= 4) {
+            if (count >= 7) {
                 m.appendReplacement(sb, Matcher.quoteReplacement(word));
             } else {
-                m.appendReplacement(sb, Matcher.quoteReplacement(word + " " + word));
+                m.appendReplacement(sb, Matcher.quoteReplacement(word + " " + word + " " + word));
             }
         }
         m.appendTail(sb);
         s = sb.toString();
 
-        // 2. Syntagmes/phrases courtes répétées >= 2 fois en boucle (ex: "c'est bon, c'est bon, c'est bon")
-        Pattern phraseLoopPat = Pattern.compile("(?i)\\b(\\p{L}{2,}(?:[\\s,.!?;:…—–-]+\\p{L}+){1,4})\\b(?:[\\s,.!?;:…—–-]+(?i)\\1\\b){2,}");
+        // 2. Syntagmes/phrases courtes répétées >= 5 fois en boucle d'hallucination
+        Pattern phraseLoopPat = Pattern.compile("(?i)\\b(\\p{L}{2,}(?:[\\s,.!?;:…—–-]+\\p{L}+){1,4})\\b(?:[\\s,.!?;:…—–-]+(?i)\\1\\b){4,}");
         s = phraseLoopPat.matcher(s).replaceAll("$1");
         return s.trim();
     }
@@ -1128,9 +1143,24 @@ public class SpeechWorkflowService {
         return sanitizeAndMergeCompoundWords(result);
     }
 
+    private static final Set<String> DANGLING_PROCLITICS_FR = new HashSet<>(Arrays.asList(
+            "de", "du", "des", "à", "au", "aux", "en", "dans", "sur", "sous", "chez", "vers",
+            "pour", "par", "avec", "sans", "entre", "contre",
+            "le", "la", "les", "un", "une", "ce", "cet", "cette", "ces",
+            "mon", "ton", "son", "ma", "ta", "sa", "mes", "tes", "ses", "notre", "votre", "leur",
+            "je", "tu", "il", "ils", "on", "me", "te", "se", "ne", "que", "qu", "qui"
+    ));
+
+    private static final Set<String> TURN_RESPONSE_STARTERS_FR = new HashSet<>(Arrays.asList(
+            "ouais", "oui", "non", "nan", "mouais", "d'accord", "daccord", "ok", "okay",
+            "carrément", "exactement", "absolument", "grave", "bof",
+            "euh", "euuh", "euhh", "euuuh", "hum", "mmh", "mh", "hm", "bah", "ben"
+    ));
+
     /**
-     * Garantit que les mots composés français (ex: "aujourd'hui") et contractions avec élision
-     * ne sont jamais scindés entre plusieurs segments ou badges de locuteurs distincts.
+     * Garantit que les mots composés français (ex: "aujourd'hui"), contractions avec élision,
+     * et compléments de prépositions ("... au royaume de" + "heart ouais" -> "... au royaume de Heart" + "Ouais")
+     * ne sont jamais scindés entre plusieurs segments ou locuteurs distincts.
      */
     public static List<TranscriptionSegment> sanitizeAndMergeCompoundWords(List<TranscriptionSegment> segments) {
         if (segments == null || segments.isEmpty()) return segments != null ? segments : new ArrayList<>();
@@ -1166,6 +1196,74 @@ public class SpeechWorkflowService {
                         prev.words.addAll(seg.words);
                     }
                     continue;
+                }
+
+                // Réparation du vol de complément après une préposition/article en fin de segment
+                // Ex: Perso 1: "Tu t'es amusé au royaume de" + Perso 2: "Heart ouais" ->
+                //     Perso 1: "Tu t'es amusé au royaume de Heart" + Perso 2: "Ouais"
+                String prevNoPunct = prevRaw.replaceAll("[.,!?;:…]+$", "").trim();
+                String[] prevToks = prevNoPunct.split("\\s+");
+                String lastPrevTok = prevToks.length > 0
+                        ? prevToks[prevToks.length - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-zà-ÿ0-9']", "")
+                        : "";
+                double gap = seg.startSeconds - prev.endSeconds;
+                if (DANGLING_PROCLITICS_FR.contains(lastPrevTok) && gap <= 1.5) {
+                    String[] currToks = currRaw.split("\\s+");
+                    if (currToks.length >= 2) {
+                        String firstCurrClean = currToks[0].toLowerCase(Locale.ROOT).replaceAll("[^a-zà-ÿ0-9']", "");
+                        String secondCurrClean = currToks[1].toLowerCase(Locale.ROOT).replaceAll("[^a-zà-ÿ0-9']", "");
+                        if (!TURN_RESPONSE_STARTERS_FR.contains(firstCurrClean) && TURN_RESPONSE_STARTERS_FR.contains(secondCurrClean)) {
+                            String stolenWord = currToks[0].replaceAll("[,;:]+$", "");
+                            prev.text = prevNoPunct + " " + stolenWord;
+                            prev.syllables = estimateFrenchSyllables(prev.text);
+                            prev.versionFidele = prev.text;
+                            prev.versionDoublage = prev.text;
+                            prev.versionSynchro = prev.text;
+                            prev.versionCourte = prev.text;
+
+                            StringBuilder remSb = new StringBuilder();
+                            for (int k = 1; k < currToks.length; k++) {
+                                if (remSb.length() > 0) remSb.append(" ");
+                                remSb.append(currToks[k]);
+                            }
+                            String remText = remSb.toString().trim();
+                            if (!remText.isEmpty() && Character.isLowerCase(remText.charAt(0))) {
+                                remText = Character.toUpperCase(remText.charAt(0)) + remText.substring(1);
+                            }
+                            seg.text = remText;
+                            seg.syllables = estimateFrenchSyllables(seg.text);
+                            seg.versionFidele = seg.text;
+                            seg.versionDoublage = seg.text;
+                            seg.versionSynchro = seg.text;
+                            seg.versionCourte = seg.text;
+
+                            if (seg.words != null && seg.words.size() >= 2) {
+                                WordTiming w0 = seg.words.remove(0);
+                                if (prev.words == null) prev.words = new ArrayList<>();
+                                prev.words.add(w0);
+                                prev.endSeconds = snapTenth(Math.max(prev.startSeconds + MIN_PHRASE_DUR_SEC, w0.end));
+                                seg.startSeconds = snapTenth(Math.max(prev.endSeconds + MIN_PHRASE_GAP_SEC, seg.words.get(0).start));
+                                seg.endSeconds = Math.max(snapTenth(seg.startSeconds + MIN_PHRASE_DUR_SEC), seg.endSeconds);
+                            } else {
+                                double transferDur = Math.min(0.4, Math.max(0.2, seg.getDuration() * 0.35));
+                                prev.endSeconds = snapTenth(prev.endSeconds + transferDur);
+                                seg.startSeconds = snapTenth(Math.max(prev.endSeconds + MIN_PHRASE_GAP_SEC, seg.startSeconds + transferDur));
+                                seg.endSeconds = Math.max(snapTenth(seg.startSeconds + MIN_PHRASE_DUR_SEC), seg.endSeconds);
+                            }
+                        }
+                    } else if (currToks.length == 1) {
+                        String onlyCurrClean = currToks[0].toLowerCase(Locale.ROOT).replaceAll("[^a-zà-ÿ0-9']", "");
+                        if (!TURN_RESPONSE_STARTERS_FR.contains(onlyCurrClean)) {
+                            prev.text = prevNoPunct + " " + currRaw;
+                            prev.syllables = estimateFrenchSyllables(prev.text);
+                            prev.endSeconds = Math.max(prev.endSeconds, seg.endSeconds);
+                            if (seg.words != null && !seg.words.isEmpty()) {
+                                if (prev.words == null) prev.words = new ArrayList<>();
+                                prev.words.addAll(seg.words);
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             merged.add(seg);

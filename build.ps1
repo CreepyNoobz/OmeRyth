@@ -1,4 +1,7 @@
 # Build script for OmeRyth
+param(
+    [switch]$RunTests = $false
+)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -8,7 +11,7 @@ Write-Host "=======================================================" -Foreground
 Write-Host ""
 
 # 0. Arrêter toute instance existante pour libérer les fichiers JAR et bin
-Get-Process -Name 'OmeRyth' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name 'OmeRyth*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name 'javaw', 'java' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*OmeRyth*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
@@ -32,20 +35,20 @@ if (Test-Path $localInstall) {
         Write-Host "[0/4] Restauration de FFmpeg embarqué depuis $localInstall..." -ForegroundColor Magenta
         Copy-Item -Path (Join-Path $localInstall 'ffmpeg\*') -Destination 'ffmpeg\' -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if (((-not (Test-Path 'NativeDialog.exe')) -or ((Get-Item 'NativeDialog.exe').Length -lt 1024)) -and (Test-Path (Join-Path $localInstall 'NativeDialog.exe'))) {
+    $ndItem = Get-Item 'NativeDialog.exe' -ErrorAction SilentlyContinue
+    if ((-not (Test-Path 'NativeDialog.exe') -or ($ndItem -and $ndItem.Length -lt 1024)) -and (Test-Path (Join-Path $localInstall 'NativeDialog.exe'))) {
         Copy-Item -Path (Join-Path $localInstall 'NativeDialog.exe') -Destination 'NativeDialog.exe' -Force -ErrorAction SilentlyContinue
     }
 }
 
-# 1. Clean / create bin
-if (Test-Path 'bin') {
-    Remove-Item 'bin' -Recurse -Force
+# 1. Prepare bin directory
+if (-not (Test-Path 'bin')) {
+    New-Item -ItemType Directory -Path 'bin' | Out-Null
 }
-New-Item -ItemType Directory -Path 'bin' | Out-Null
 
 # 2. Compile Java sources
 Write-Host "[1/4] Compilation des sources Java..." -ForegroundColor Yellow
-$javaFiles = Get-ChildItem -Path 'src\app' -Recurse -Filter '*.java' | Select-Object -ExpandProperty FullName
+$javaFiles = Get-ChildItem -Path 'src' -Recurse -Filter '*.java' | Select-Object -ExpandProperty FullName
 $srcListFile = '.src_files.txt'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllLines($srcListFile, $javaFiles, $utf8NoBom)
@@ -58,14 +61,22 @@ if ($LASTEXITCODE -ne 0) {
 }
 Remove-Item $srcListFile -Force -ErrorAction SilentlyContinue
 
-# Compilation du helper natif d'exploration de fichiers (NativeDialog.exe)
+# Compilation du helper natif d'exploration de fichiers (NativeDialog.exe) uniquement si necessaire
 if (Test-Path 'src\native\NativeDialog.cs') {
-    $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    if (Test-Path $csc) {
-        Write-Host "Compilation de NativeDialog.exe..." -ForegroundColor DarkGray
-        & $csc /nologo /target:exe /platform:anycpu /out:NativeDialog.exe /lib:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:PresentationFramework.dll /r:PresentationCore.dll /r:WindowsBase.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll src\native\NativeDialog.cs
-        if (Test-Path 'bin') {
-            Copy-Item -Path 'NativeDialog.exe' -Destination 'bin\NativeDialog.exe' -Force -ErrorAction SilentlyContinue
+    $needCompile = $false
+    if (-not (Test-Path 'NativeDialog.exe')) {
+        $needCompile = $true
+    } elseif ((Get-Item 'src\native\NativeDialog.cs').LastWriteTime -gt (Get-Item 'NativeDialog.exe').LastWriteTime) {
+        $needCompile = $true
+    }
+    if ($needCompile) {
+        $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (Test-Path $csc) {
+            Write-Host "Compilation de NativeDialog.exe..." -ForegroundColor DarkGray
+            & $csc /nologo /target:exe /platform:anycpu /out:NativeDialog.exe /lib:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:PresentationFramework.dll /r:PresentationCore.dll /r:WindowsBase.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll src\native\NativeDialog.cs
+            if (Test-Path 'bin') {
+                Copy-Item -Path 'NativeDialog.exe' -Destination 'bin\NativeDialog.exe' -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }
@@ -83,13 +94,17 @@ if (-not $jarCmd) {
     $jarCmd = 'jar'
 }
 
-# 3. Extract libraries into bin to create a fat JAR
-Write-Host "[2/4] Intégration des librairies dans le paquet..." -ForegroundColor Yellow
-Push-Location 'bin'
-Get-ChildItem '..\libs\*.jar' | ForEach-Object {
-    & $jarCmd xf $_.FullName
+# 3. Extraction des bibliotheques dans bin si necessaire
+if (-not (Test-Path 'bin\com\sun\jna')) {
+    Write-Host "[2/4] Integration des librairies dans le paquet..." -ForegroundColor Yellow
+    Push-Location 'bin'
+    Get-ChildItem '..\libs\*.jar' | ForEach-Object {
+        & $jarCmd xf $_.FullName
+    }
+    Pop-Location
+} else {
+    Write-Host "[2/4] Librairies deja integrees dans le paquet." -ForegroundColor DarkGray
 }
-Pop-Location
 
 # 4. Copy resource images and dictionaries
 if (-not (Test-Path 'bin\images')) {
@@ -105,22 +120,22 @@ if (Test-Path 'src\dictionaries') {
 }
 
 # 5. Create OmeRyth.jar
-Write-Host "[3/4] Création du JAR exécutable (OmeRyth.jar)..." -ForegroundColor Yellow
+Write-Host "[3/4] Creation du JAR executable (OmeRyth.jar)..." -ForegroundColor Yellow
 & $jarCmd cfm 'OmeRyth.jar' 'manifest.txt' -C 'bin' .
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "Erreur lors de la création d'OmeRyth.jar."
+    Write-Error "Erreur lors de la creation d'OmeRyth.jar."
     exit 1
 }
 
 # 6. Create OmeRyth.exe with Launch4j
-Write-Host "[4/4] Création de l'exécutable OmeRyth.exe (Launch4j GUI)..." -ForegroundColor Yellow
-Get-Process -Name 'OmeRyth' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Write-Host "[4/4] Creation de l'executable OmeRyth.exe (Launch4j GUI)..." -ForegroundColor Yellow
+Get-Process -Name 'OmeRyth*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 $launch4jc = 'C:\Program Files (x86)\Launch4j\launch4jc.exe'
 if (Test-Path $launch4jc) {
     $l4jConfig = @"
 <launch4jConfig>
-  <dontWrapJar>false</dontWrapJar>
+  <dontWrapJar>true</dontWrapJar>
   <headerType>gui</headerType>
   <jar>OmeRyth.jar</jar>
   <outfile>OmeRyth.exe</outfile>
@@ -144,15 +159,56 @@ if (Test-Path $launch4jc) {
     <opt>-Dfile.encoding=UTF-8</opt>
     <opt>-Dsun.awt.windows.useCommonItemDialog=true</opt>
   </jre>
+  <versionInfo>
+    <fileVersion>1.0.0.0</fileVersion>
+    <txtFileVersion>1.0.0.0</txtFileVersion>
+    <fileDescription>OmeRyth - Logiciel de Bande Rythmo et Doublage</fileDescription>
+    <copyright>Copyright (C) 2026 OmeRyth. Tous droits reserves.</copyright>
+    <productVersion>1.0.0.0</productVersion>
+    <txtProductVersion>1.0.0.0</txtProductVersion>
+    <productName>OmeRyth</productName>
+    <companyName>OmeRyth Studio</companyName>
+    <internalName>OmeRyth</internalName>
+    <originalFilename>OmeRyth.exe</originalFilename>
+    <trademarks>OmeRyth</trademarks>
+  </versionInfo>
 </launch4jConfig>
 "@
-    Set-Content -Path '.l4j_tmp.xml' -Value $l4jConfig -Encoding UTF8
-    & $launch4jc '.l4j_tmp.xml'
-    Remove-Item '.l4j_tmp.xml' -Force -ErrorAction SilentlyContinue
-    Write-Host "OmeRyth.exe généré avec succès !" -ForegroundColor Green
+    try {
+        Set-Content -Path '.l4j_tmp.xml' -Value $l4jConfig -Encoding UTF8
+        & $launch4jc '.l4j_tmp.xml'
+        Remove-Item '.l4j_tmp.xml' -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "Generation d'OmeRyth.exe en attente de deverrouillage antivirus."
+    }
+
+    # Signature Authenticode locale pour eviter les faux positifs antivirus ML
+    try {
+        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like '*OmeRyth*' } | Select-Object -First 1
+        if (-not $cert) {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=OmeRyth Studio, O=OmeRyth, C=FR' -CertStoreLocation 'Cert:\CurrentUser\My' -FriendlyName 'OmeRyth Code Signing' -NotAfter (Get-Date).AddYears(5)
+        }
+        if ($cert -and (Test-Path 'OmeRyth.exe')) {
+            Set-AuthenticodeSignature -FilePath 'OmeRyth.exe' -Certificate $cert | Out-Null
+            Write-Host "OmeRyth.exe signe avec certificat Authenticode !" -ForegroundColor Green
+        }
+        if ($cert -and (Test-Path 'NativeDialog.exe')) {
+            Set-AuthenticodeSignature -FilePath 'NativeDialog.exe' -Certificate $cert | Out-Null
+        }
+    } catch {}
 } else {
     Write-Warning "Launch4j introuvable dans $launch4jc"
 }
 
 Write-Host ""
 Write-Host "Build terminé avec succès !" -ForegroundColor Green
+
+if ($RunTests -or ($args -contains 'test') -or ($args -contains '-test')) {
+    Write-Host ""
+    Write-Host "[Tests] Execution de la suite de validation SmokeTests..." -ForegroundColor Cyan
+    & java -cp "bin;libs/*" tests.SmokeTests
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Echec de la suite de tests SmokeTests."
+        exit $LASTEXITCODE
+    }
+}

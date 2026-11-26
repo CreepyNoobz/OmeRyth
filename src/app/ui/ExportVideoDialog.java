@@ -136,6 +136,8 @@ public class ExportVideoDialog extends JDialog {
         public int fps = 60;
         public boolean includeAudio = true;
         public boolean removeVocals = false;
+        public String voiceSeparationEngine = "DEMUCS"; // "DEMUCS", "SAM_AUDIO" ou "BS_ROFORMER"
+        public String samAudioPrompt = "keep all background sound no voices";
         public boolean antiCopyright = false;
         public int antiCopyrightOpacity = 20;
         public boolean isMontageMode = false;
@@ -153,6 +155,26 @@ public class ExportVideoDialog extends JDialog {
         public int roleLabelScalePercent = 100; // 10% à 200%
         public TextOverlayConfig textOverlay = new TextOverlayConfig();
         public boolean approved = false;
+    }
+
+    /**
+     * Mappe un identifiant moteur ("DEMUCS", "SAM_AUDIO", "BS_ROFORMER") vers l'index du sélecteur comboVoiceEngine.
+     */
+    public static int voiceSeparationEngineToComboIndex(String engine) {
+        if ("SAM_AUDIO".equalsIgnoreCase(engine)) return 1;
+        if ("BS_ROFORMER".equalsIgnoreCase(engine)) return 2;
+        return 0;
+    }
+
+    /**
+     * Mappe l'index sélectionné de comboVoiceEngine vers l'identifiant moteur enregistré.
+     */
+    public static String comboIndexToVoiceSeparationEngine(int index) {
+        return switch (index) {
+            case 1 -> "SAM_AUDIO";
+            case 2 -> "BS_ROFORMER";
+            default -> "DEMUCS";
+        };
     }
 
     public static class MontagePreset {
@@ -175,6 +197,8 @@ public class ExportVideoDialog extends JDialog {
         public boolean mirrorVideo;
         public int roleLabelScalePercent = 100;
         public TextOverlayConfig textOverlay = new TextOverlayConfig();
+        public String voiceSeparationEngine = "DEMUCS";
+        public String samAudioPrompt = "keep all background sound no voices";
         public boolean isBuiltin;
 
         public MontagePreset(String name, int width, int height, Rectangle videoRect, Rectangle bandRect,
@@ -924,6 +948,9 @@ public class ExportVideoDialog extends JDialog {
     private JSpinner spinnerElemW;
     private JSpinner spinnerElemH;
     private JCheckBox checkMontageRemoveVocals;
+    private JComboBox<String> comboVoiceEngine;
+    private JPanel panelVoiceEngineOptions;
+    private JTextField txtSamPrompt;
     private JCheckBox checkAntiCopyright;
     private JSpinner spinnerAntiCopyrightOpacity;
     private JCheckBox checkMirrorVideo;
@@ -1864,15 +1891,62 @@ public class ExportVideoDialog extends JDialog {
                 new Color(212, 212, 216)
         ));
 
-        checkMontageRemoveVocals = new JCheckBox("Retirer les voix (IA Demucs - Conserver musique)", false);
+        checkMontageRemoveVocals = new JCheckBox("Retirer les voix (Conserver musique / ambiance)", false);
         checkMontageRemoveVocals.setFont(new Font("Segoe UI", Font.PLAIN, 11));
         checkMontageRemoveVocals.setForeground(new Color(245, 158, 11));
-        checkMontageRemoveVocals.setToolTipText("Supprime les dialogues via le réseau de neurones IA Demucs pour permettre aux comédiens de doubler par-dessus.");
+        checkMontageRemoveVocals.setToolTipText("Supprime les dialogues via IA (Demucs ou SAM-Audio) pour permettre aux comédiens de doubler par-dessus.");
         checkMontageRemoveVocals.addActionListener(e -> {
             updateVoiceRemovalTimelineVisibility();
             onMontageParamChanged();
         });
         optionsPanel.add(checkMontageRemoveVocals);
+
+        panelVoiceEngineOptions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 1));
+        panelVoiceEngineOptions.setVisible(false);
+
+        JLabel lblEngine = new JLabel("Moteur :");
+        lblEngine.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        lblEngine.setForeground(new Color(212, 212, 216));
+
+        comboVoiceEngine = new JComboBox<>(new String[]{
+                "Demucs IA (Rapide & Léger — ~80 Mo)",
+                "SAM-Audio IA (Meta — ~3.3 Go)",
+                "BS-RoFormer IA (Qualité Studio ★ — ~640 Mo)"
+        });
+        comboVoiceEngine.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        comboVoiceEngine.setPreferredSize(new Dimension(265, 22));
+        comboVoiceEngine.setToolTipText("<html><b>Comparatif des 3 moteurs IA :</b><br>"
+                + "• <b>Demucs IA</b> : + Rapide &amp; + léger (~80 Mo), bonne qualité.<br>"
+                + "• <b>BS-RoFormer IA</b> : Meilleure qualité studio (~12.98 dB SDR), poids moyen (~640 Mo), vitesse moyenne.<br>"
+                + "• <b>SAM-Audio IA (Meta)</b> : + Lourd (~3.3 Go), + lent (diffusion), très propre sur dialogues cinéma.</html>");
+
+        JLabel lblSamPrompt = new JLabel("Prompt :");
+        lblSamPrompt.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        lblSamPrompt.setForeground(new Color(212, 212, 216));
+        lblSamPrompt.setVisible(false);
+
+        txtSamPrompt = new JTextField("keep all background sound no voices", 22);
+        txtSamPrompt.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        txtSamPrompt.setEditable(false);
+        txtSamPrompt.setFocusable(false);
+        txtSamPrompt.setVisible(false);
+
+        Runnable updateEngineControls = () -> {
+            // Le prompt est entièrement masqué et géré en interne par SAM-Audio
+            lblSamPrompt.setVisible(false);
+            txtSamPrompt.setVisible(false);
+            panelVoiceEngineOptions.revalidate();
+            panelVoiceEngineOptions.repaint();
+        };
+        comboVoiceEngine.addActionListener(e -> {
+            updateEngineControls.run();
+            onMontageParamChanged();
+        });
+        updateEngineControls.run();
+
+        panelVoiceEngineOptions.add(lblEngine);
+        panelVoiceEngineOptions.add(comboVoiceEngine);
+        optionsPanel.add(panelVoiceEngineOptions);
 
         JPanel antiCopyrightPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         checkAntiCopyright = new JCheckBox("Filtre Anti-Copyright :", false);
@@ -2206,9 +2280,17 @@ public class ExportVideoDialog extends JDialog {
             };
             config.includeAudio = true;
             config.removeVocals = checkMontageRemoveVocals.isSelected();
-            if (config.removeVocals && voiceExclusionTimeline != null) {
-                config.voiceKeepZones = voiceExclusionTimeline.getNormalizedZones();
-                config.voiceCutMode = voiceExclusionTimeline.isVoiceCutMode();
+            if (config.removeVocals) {
+                config.voiceSeparationEngine = (comboVoiceEngine != null)
+                        ? comboIndexToVoiceSeparationEngine(comboVoiceEngine.getSelectedIndex()) : "DEMUCS";
+                config.samAudioPrompt = "keep all background sound no voices";
+                if (voiceExclusionTimeline != null) {
+                    config.voiceKeepZones = voiceExclusionTimeline.getNormalizedZones();
+                    config.voiceCutMode = voiceExclusionTimeline.isVoiceCutMode();
+                } else {
+                    config.voiceKeepZones = new java.util.ArrayList<>();
+                    config.voiceCutMode = true;
+                }
             } else {
                 config.voiceKeepZones = new java.util.ArrayList<>();
                 config.voiceCutMode = true;
@@ -2289,6 +2371,9 @@ public class ExportVideoDialog extends JDialog {
 
     private void updateVoiceRemovalTimelineVisibility() {
         boolean active = (checkMontageRemoveVocals != null && checkMontageRemoveVocals.isSelected());
+        if (panelVoiceEngineOptions != null) {
+            panelVoiceEngineOptions.setVisible(active);
+        }
         if (voiceExclusionTimeline != null) {
             voiceExclusionTimeline.setVisible(active);
             if (!active && isPreviewPlaying) {
@@ -2702,6 +2787,12 @@ public class ExportVideoDialog extends JDialog {
         if (p.bandRect != null) montageCanvas.setBandRect(p.bandRect.x, p.bandRect.y, p.bandRect.width, p.bandRect.height);
 
         checkMontageRemoveVocals.setSelected(p.removeVocals);
+        if (comboVoiceEngine != null) {
+            comboVoiceEngine.setSelectedIndex(voiceSeparationEngineToComboIndex(p.voiceSeparationEngine));
+        }
+        if (txtSamPrompt != null) {
+            txtSamPrompt.setText("keep all background sound no voices");
+        }
         updateVoiceRemovalTimelineVisibility();
         checkAntiCopyright.setSelected(p.antiCopyright);
         spinnerAntiCopyrightOpacity.setEnabled(p.antiCopyright);
@@ -2845,6 +2936,8 @@ public class ExportVideoDialog extends JDialog {
         boolean mirror = (checkMirrorVideo != null && checkMirrorVideo.isSelected());
         MontagePreset newPreset = new MontagePreset(finalName, w, h, vr, br, tName, remVoc, antiC, antiCopac, blur, blurR, blurOp, fps, sec, enc, layers, wmCfg, mirror, false);
         newPreset.roleLabelScalePercent = (sliderMontageRoleLabelScale != null) ? sliderMontageRoleLabelScale.getValue() : 100;
+        newPreset.voiceSeparationEngine = (comboVoiceEngine != null) ? comboIndexToVoiceSeparationEngine(comboVoiceEngine.getSelectedIndex()) : "DEMUCS";
+        newPreset.samAudioPrompt = "keep all background sound no voices";
 
         int insertIdx = montagePresetModel.getSize() - 1;
         montagePresetModel.insertElementAt(newPreset, Math.max(0, insertIdx));
@@ -2961,6 +3054,12 @@ public class ExportVideoDialog extends JDialog {
                                 mp.roleLabelScalePercent = Math.max(10, Math.min(200, Integer.parseInt(parts[18].trim())));
                             } catch (NumberFormatException ignored) {}
                         }
+                        if (parts.length > 19 && !parts[19].trim().isEmpty()) {
+                            mp.voiceSeparationEngine = parts[19].trim();
+                        }
+                        if (parts.length > 20 && !parts[20].trim().isEmpty()) {
+                            mp.samAudioPrompt = "keep all background sound no voices";
+                        }
                         list.add(mp);
                     }
                 }
@@ -2984,7 +3083,9 @@ public class ExportVideoDialog extends JDialog {
                 String val = p.name + "|" + p.width + "|" + p.height + "|" + vrStr + "|" + brStr + "|" +
                         p.templateName + "|" + p.removeVocals + "|" + p.antiCopyright + "|" + p.antiCopyrightOpacity + "|" +
                         p.blurBackground + "|" + p.blurRadius + "|" + p.blurOpacity + "|" + p.fps + "|" +
-                        p.visibleSeconds + "|" + p.encoder + "|" + layersStr + "|" + wmStr + "|" + p.mirrorVideo + "|" + p.roleLabelScalePercent;
+                        p.visibleSeconds + "|" + p.encoder + "|" + layersStr + "|" + wmStr + "|" + p.mirrorVideo + "|" +
+                        p.roleLabelScalePercent + "|" + (p.voiceSeparationEngine != null ? p.voiceSeparationEngine : "DEMUCS") + "|" +
+                        "keep all background sound no voices";
                 props.setProperty("montage_preset." + (count++), val);
             }
         }

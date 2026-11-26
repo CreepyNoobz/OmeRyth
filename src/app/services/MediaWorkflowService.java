@@ -488,14 +488,42 @@ public class MediaWorkflowService {
                         && config.textOverlay.text != null && !config.textOverlay.text.trim().isEmpty();
                 try {
                     if (config.removeVocals && fichierSelectionne != null && fichierSelectionne.exists()) {
-                        if (isDemucsAvailable()) {
-                            publish(new ExportProgress(0, 0, totalFrames, 0, 0, "Demucs IA (Initialisation séparation vocale...)"));
+                        String sepEngine = "DEMUCS";
+                        String sepLabel = "Demucs IA";
+                        String tempPrefix = "omeryth_demucs_";
+                        boolean canRunSep = isDemucsAvailable();
+                        if ("BS_ROFORMER".equalsIgnoreCase(config.voiceSeparationEngine)) {
+                            sepEngine = "BS_ROFORMER";
+                            sepLabel = "BS-RoFormer IA";
+                            tempPrefix = "omeryth_bsr_";
+                            canRunSep = true;
+                        } else if ("SAM_AUDIO".equalsIgnoreCase(config.voiceSeparationEngine)) {
+                            sepEngine = "SAM_AUDIO";
+                            sepLabel = "SAM-Audio IA";
+                            tempPrefix = "omeryth_sam_";
+                            canRunSep = true;
+                        }
+                        if (canRunSep) {
+                            publish(new ExportProgress(0, 0, totalFrames, 0, 0, sepLabel + " (Initialisation séparation vocale...)"));
+                            final String finalLabel = sepLabel;
+                            final String finalEngine = sepEngine;
                             try {
-                                File tempWav = File.createTempFile("omeryth_demucs_", ".wav");
+                                File tempWav = File.createTempFile(tempPrefix, ".wav");
                                 tempWav.deleteOnExit();
-                                boolean ok = runDemucsSeparation(fichierSelectionne, tempWav, config.cpuThreads, (pct, msg) -> {
-                                    publish(new ExportProgress(Math.min(99, pct), 0, totalFrames, 0, 0, "Demucs IA : " + msg));
-                                }, () -> isCancelled(), ffmpegProcessRef);
+                                java.util.function.BiConsumer<Integer, String> cb = (pct, msg) ->
+                                        publish(new ExportProgress(Math.min(99, pct), 0, totalFrames, 0, 0, finalLabel + " : " + msg));
+                                boolean ok = switch (finalEngine) {
+                                    case "BS_ROFORMER" -> runBsRoformerSeparation(
+                                            fichierSelectionne, tempWav, config.voiceKeepZones, config.voiceCutMode,
+                                            config.cpuThreads, cb, () -> isCancelled(), ffmpegProcessRef);
+                                    case "SAM_AUDIO" -> runSamAudioSeparation(
+                                            fichierSelectionne, tempWav, "keep all background sound no voices",
+                                            config.voiceKeepZones, config.voiceCutMode, config.cpuThreads, cb,
+                                            () -> isCancelled(), ffmpegProcessRef);
+                                    default -> runDemucsSeparation(
+                                            fichierSelectionne, tempWav, config.cpuThreads, cb,
+                                            () -> isCancelled(), ffmpegProcessRef);
+                                };
                                 if (ok && tempWav.exists() && tempWav.length() > 0) {
                                     separatedAudio = tempWav;
                                 }
@@ -703,7 +731,13 @@ public class MediaWorkflowService {
                                 filter.append(";[2:a]aresample=async=1:first_pts=0[aout]");
                             }
                         } else if (config.removeVocals) {
-                            if (config.voiceKeepZones != null && !config.voiceKeepZones.isEmpty()) {
+                            boolean isSam = "SAM_AUDIO".equalsIgnoreCase(config.voiceSeparationEngine);
+                            boolean isBsRoformer = "BS_ROFORMER".equalsIgnoreCase(config.voiceSeparationEngine);
+                            if (isSam || isBsRoformer) {
+                                // Ne jamais appliquer le filtre de déphasage stéréo (stereotools L-R) quand SAM-Audio
+                                // ou BS-RoFormer a été choisi, car stereotools laisse passer les voix stéréo et dégrade le son.
+                                filter.append(";[1:a]aresample=async=1:first_pts=0[aout]");
+                            } else if (config.voiceKeepZones != null && !config.voiceKeepZones.isEmpty()) {
                                 StringBuilder keepExpr = new StringBuilder();
                                 for (int i = 0; i < config.voiceKeepZones.size(); i++) {
                                     double[] z = config.voiceKeepZones.get(i);
@@ -899,8 +933,8 @@ public class MediaWorkflowService {
                     ExportProgress p = chunks.get(chunks.size() - 1);
                     progressBar.setValue(p.percent);
                     progressBar.setString(p.percent + "%");
-                    if (p.encoderName != null && p.encoderName.startsWith("Demucs IA")) {
-                        statusLabel.setText("Extraction vocale IA (Demucs en cours)...");
+                    if (p.encoderName != null && (p.encoderName.startsWith("Demucs IA") || p.encoderName.startsWith("SAM-Audio IA") || p.encoderName.startsWith("BS-RoFormer IA"))) {
+                        statusLabel.setText("Extraction vocale IA (" + p.encoderName + ")...");
                         speedLabel.setText(p.encoderName);
                     } else {
                         statusLabel.setText("Exportation : image " + p.frame + " / " + p.total + " (" + p.percent + "%)");
@@ -1015,20 +1049,72 @@ public class MediaWorkflowService {
         if (outputFile == null) return;
         final File finalOutput = outputFile;
 
-        boolean demucsAvailable = isDemucsAvailable();
+        java.util.List<String> availableLabels = new java.util.ArrayList<>();
+        java.util.List<String> availableCodes = new java.util.ArrayList<>();
+        if (isBsRoformerAvailable()) {
+            availableLabels.add("BS-RoFormer IA (Qualité Studio ★ — ~640 Mo)");
+            availableCodes.add("BS_ROFORMER");
+        }
+        if (isDemucsAvailable()) {
+            availableLabels.add("Demucs IA (Rapide & Léger — ~80 Mo)");
+            availableCodes.add("DEMUCS");
+        }
+        if (isSamAudioAvailable()) {
+            availableLabels.add("SAM-Audio IA (Meta — ~3.3 Go)");
+            availableCodes.add("SAM_AUDIO");
+        }
+
+        String chosenCode = "FFMPEG";
+        if (availableCodes.size() > 1) {
+            String choice = (String) JOptionPane.showInputDialog(
+                    owner,
+                    "Choisissez le moteur IA pour retirer les voix :",
+                    "Moteur de séparation vocale",
+                    JOptionPane.QUESTION_MESSAGE,
+                    null,
+                    availableLabels.toArray(new String[0]),
+                    availableLabels.get(0)
+            );
+            if (choice == null) return;
+            int idx = availableLabels.indexOf(choice);
+            chosenCode = availableCodes.get(Math.max(0, idx));
+        } else if (availableCodes.size() == 1) {
+            chosenCode = availableCodes.get(0);
+        }
+
+        final String selectedEngine = chosenCode;
+        final boolean aiSelected = !"FFMPEG".equals(selectedEngine);
+        final String dialogTitle = switch (selectedEngine) {
+            case "BS_ROFORMER" -> "Séparation vocale par IA (BS-RoFormer ViperX)";
+            case "SAM_AUDIO" -> "Séparation vocale par IA (Meta SAM-Audio)";
+            case "DEMUCS" -> "Séparation vocale par IA (Facebook Demucs)";
+            default -> "Filtrage acoustique des voix (FFmpeg)";
+        };
+        final String initBarMsg = switch (selectedEngine) {
+            case "BS_ROFORMER" -> "Initialisation du modèle IA BS-RoFormer...";
+            case "SAM_AUDIO" -> "Initialisation du modèle IA SAM-Audio...";
+            case "DEMUCS" -> "Initialisation du modèle IA Demucs...";
+            default -> "Suppression des voix et isolation de l'ambiance...";
+        };
+        final String initialEngineLabel = switch (selectedEngine) {
+            case "BS_ROFORMER" -> "BS-RoFormer IA (Qualité Studio)";
+            case "SAM_AUDIO" -> "SAM-Audio IA (Meta)";
+            case "DEMUCS" -> "Demucs IA (Haute Fidélité)";
+            default -> "Filtre FFmpeg (stereotools)";
+        };
 
         JDialog progressDialog = new JDialog(owner, "Extraction audio sans voix...", false);
         JProgressBar progressBar = new JProgressBar(0, 100);
         progressBar.setStringPainted(true);
         progressBar.setValue(0);
-        progressBar.setString(demucsAvailable ? "Initialisation du modèle IA Demucs..." : "Suppression des voix et isolation de l'ambiance...");
-        if (!demucsAvailable) {
+        progressBar.setString(initBarMsg);
+        if (!aiSelected) {
             progressBar.setIndeterminate(true);
         }
 
-        JLabel titleLabel = new JLabel(demucsAvailable ? "Séparation vocale par IA (Facebook Demucs)" : "Filtrage acoustique des voix (FFmpeg)");
+        JLabel titleLabel = new JLabel(dialogTitle);
         titleLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
-        JLabel statusLabel = new JLabel(demucsAvailable ? "Préparation de l'extraction et du réseau neuronal..." : "Filtrage des fréquences vocales...");
+        JLabel statusLabel = new JLabel(aiSelected ? "Préparation de l'extraction et du réseau neuronal..." : "Filtrage des fréquences vocales...");
         statusLabel.setFont(new Font("Segoe UI", Font.PLAIN, 11));
         statusLabel.setForeground(new Color(110, 110, 120));
 
@@ -1056,18 +1142,21 @@ public class MediaWorkflowService {
         AtomicReference<Process> activeProcess = new AtomicReference<>();
 
         SwingWorker<Boolean, String> worker = new SwingWorker<>() {
-            private String usedEngine = demucsAvailable ? "Demucs IA (Haute Fidélité)" : "Filtre FFmpeg (stereotools)";
+            private String usedEngine = initialEngineLabel;
 
             @Override
             protected Boolean doInBackground() throws Exception {
-                if (demucsAvailable) {
+                if (aiSelected) {
                     boolean isWav = finalOutput.getName().toLowerCase().endsWith(".wav");
-                    File targetWav = isWav ? finalOutput : File.createTempFile("demucs_out_", ".wav");
+                    File targetWav = isWav ? finalOutput : File.createTempFile("omeryth_sep_", ".wav");
                     if (!isWav) targetWav.deleteOnExit();
 
-                    boolean ok = runDemucsSeparation(videoFile, targetWav, (pct, msg) -> {
-                        publish(pct + ":" + msg);
-                    }, () -> isCancelled(), activeProcess);
+                    java.util.function.BiConsumer<Integer, String> pctCb = (pct, msg) -> publish(pct + ":" + msg);
+                    boolean ok = switch (selectedEngine) {
+                        case "BS_ROFORMER" -> runBsRoformerSeparation(videoFile, targetWav, pctCb, () -> isCancelled(), activeProcess);
+                        case "SAM_AUDIO" -> runSamAudioSeparation(videoFile, targetWav, "keep all background sound no voices", pctCb, () -> isCancelled(), activeProcess);
+                        default -> runDemucsSeparation(videoFile, targetWav, pctCb, () -> isCancelled(), activeProcess);
+                    };
 
                     if (ok && targetWav.exists() && targetWav.length() > 0) {
                         if (!isWav) {
@@ -1090,7 +1179,7 @@ public class MediaWorkflowService {
 
                     if (isCancelled()) return false;
 
-                    // En cas d'échec imprévu de Demucs, repli sur le filtre FFmpeg
+                    // En cas d'échec imprévu du moteur IA, repli sur le filtre FFmpeg
                     usedEngine = "Filtre FFmpeg (Repli)";
                     publish("50:Repli sur le filtre acoustique FFmpeg...");
                 }
@@ -1556,6 +1645,78 @@ public class MediaWorkflowService {
         return null;
     }
 
+    public File findSamAudioWorkerScript() {
+        File f = new File("whisperx_engine/sam_audio_worker.py");
+        if (f.exists()) return f;
+
+        File parentLocal = new File("OmeRyth/whisperx_engine/sam_audio_worker.py");
+        if (parentLocal.exists()) return parentLocal;
+
+        return null;
+    }
+
+    public File findBsRoformerWorkerScript() {
+        File f = new File("whisperx_engine/bs_roformer_worker.py");
+        if (f.exists()) return f;
+
+        File parentLocal = new File("OmeRyth/whisperx_engine/bs_roformer_worker.py");
+        if (parentLocal.exists()) return parentLocal;
+
+        return null;
+    }
+
+    private boolean checkPythonModulesAvailable(String... modules) {
+        String python = findPython();
+        if (python == null) return false;
+        StringBuilder tuple = new StringBuilder();
+        for (int i = 0; i < modules.length; i++) {
+            if (i > 0) tuple.append(',');
+            tuple.append('\'').append(modules[i]).append('\'');
+        }
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                    python, "-c",
+                    "import importlib.util; assert all(importlib.util.find_spec(m) for m in (" + tuple + "))"
+            );
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            try (InputStream is = p.getInputStream()) {
+                is.transferTo(OutputStream.nullOutputStream());
+            }
+            return p.waitFor() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static Boolean cachedSamAudioAvailable = null;
+
+    public boolean isSamAudioAvailable() {
+        if (cachedSamAudioAvailable != null) {
+            return cachedSamAudioAvailable;
+        }
+        if (findSamAudioWorkerScript() == null) {
+            cachedSamAudioAvailable = false;
+            return false;
+        }
+        cachedSamAudioAvailable = checkPythonModulesAvailable("torch", "soundfile", "safetensors", "transformers", "einops");
+        return cachedSamAudioAvailable;
+    }
+
+    private static Boolean cachedBsRoformerAvailable = null;
+
+    public boolean isBsRoformerAvailable() {
+        if (cachedBsRoformerAvailable != null) {
+            return cachedBsRoformerAvailable;
+        }
+        if (findBsRoformerWorkerScript() == null) {
+            cachedBsRoformerAvailable = false;
+            return false;
+        }
+        cachedBsRoformerAvailable = checkPythonModulesAvailable("torch", "soundfile", "einops");
+        return cachedBsRoformerAvailable;
+    }
+
     public String findPython() {
         String[] candidates = {
             ".venv/Scripts/python.exe",
@@ -1681,6 +1842,158 @@ public class MediaWorkflowService {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static void appendVoiceZonesArgs(java.util.List<String> cmd,
+                                             java.util.List<double[]> voiceZones,
+                                             boolean voiceCutMode) {
+        if (voiceZones == null || voiceZones.isEmpty()) return;
+        StringBuilder zSb = new StringBuilder();
+        for (int i = 0; i < voiceZones.size(); i++) {
+            double[] z = voiceZones.get(i);
+            if (z != null && z.length >= 2 && z[1] > z[0]) {
+                if (zSb.length() > 0) zSb.append(",");
+                zSb.append(String.format(Locale.US, "%.3f-%.3f", z[0], z[1]));
+            }
+        }
+        if (zSb.length() > 0) {
+            cmd.add("--zones");
+            cmd.add(zSb.toString());
+            cmd.add("--cut-mode");
+            cmd.add(voiceCutMode ? "true" : "false");
+        }
+    }
+
+    private static boolean executeSeparationWorkerProcess(java.util.List<String> cmd,
+                                                          File outputFile,
+                                                          java.util.function.BiConsumer<Integer, String> progressCallback,
+                                                          java.util.function.BooleanSupplier cancelChecker,
+                                                          AtomicReference<Process> activeProcessRef) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            Process process = pb.start();
+            if (activeProcessRef != null) {
+                activeProcessRef.set(process);
+            }
+
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                        process.destroyForcibly();
+                        return false;
+                    }
+                    if (line.startsWith("PROGRESS:")) {
+                        String[] parts = line.split(":", 4);
+                        if (parts.length >= 4) {
+                            try {
+                                int step = Integer.parseInt(parts[1]);
+                                String msg = parts[3];
+                                if (progressCallback != null) {
+                                    progressCallback.accept(step, msg);
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    } else if (line.startsWith("ERROR:")) {
+                        if (progressCallback != null) {
+                            progressCallback.accept(0, line.substring(6));
+                        }
+                    }
+                }
+            }
+
+            int exitCode = process.waitFor();
+            return exitCode == 0 && outputFile.exists() && outputFile.length() > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean runSamAudioSeparation(File inputFile,
+                                         File outputFile,
+                                         String prompt,
+                                         java.util.function.BiConsumer<Integer, String> progressCallback,
+                                         java.util.function.BooleanSupplier cancelChecker,
+                                         AtomicReference<Process> activeProcessRef) {
+        return runSamAudioSeparation(inputFile, outputFile, prompt, null, true, Runtime.getRuntime().availableProcessors(), progressCallback, cancelChecker, activeProcessRef);
+    }
+
+    public boolean runSamAudioSeparation(File inputFile,
+                                         File outputFile,
+                                         String prompt,
+                                         java.util.List<double[]> voiceZones,
+                                         boolean voiceCutMode,
+                                         int threads,
+                                         java.util.function.BiConsumer<Integer, String> progressCallback,
+                                         java.util.function.BooleanSupplier cancelChecker,
+                                         AtomicReference<Process> activeProcessRef) {
+        String python = findPython();
+        File script = findSamAudioWorkerScript();
+        if (python == null || script == null) return false;
+
+        java.util.List<String> cmd = new java.util.ArrayList<>();
+        cmd.add(python);
+        cmd.add("-u");
+        cmd.add(script.getAbsolutePath());
+        cmd.add("--input");
+        cmd.add(inputFile.getAbsolutePath());
+        cmd.add("--output");
+        cmd.add(outputFile.getAbsolutePath());
+        cmd.add("--stem");
+        cmd.add("residual");
+        cmd.add("--prompt");
+        cmd.add("keep all background sound no voices");
+        cmd.add("--device");
+        cmd.add("auto");
+        cmd.add("--steps");
+        cmd.add("3");
+        cmd.add("--solver");
+        cmd.add("euler");
+        cmd.add("--threads");
+        cmd.add(String.valueOf(threads > 0 ? threads : Runtime.getRuntime().availableProcessors()));
+        appendVoiceZonesArgs(cmd, voiceZones, voiceCutMode);
+
+        return executeSeparationWorkerProcess(cmd, outputFile, progressCallback, cancelChecker, activeProcessRef);
+    }
+
+    public boolean runBsRoformerSeparation(File inputFile,
+                                           File outputFile,
+                                           java.util.function.BiConsumer<Integer, String> progressCallback,
+                                           java.util.function.BooleanSupplier cancelChecker,
+                                           AtomicReference<Process> activeProcessRef) {
+        return runBsRoformerSeparation(inputFile, outputFile, null, true, Runtime.getRuntime().availableProcessors(), progressCallback, cancelChecker, activeProcessRef);
+    }
+
+    public boolean runBsRoformerSeparation(File inputFile,
+                                           File outputFile,
+                                           java.util.List<double[]> voiceZones,
+                                           boolean voiceCutMode,
+                                           int threads,
+                                           java.util.function.BiConsumer<Integer, String> progressCallback,
+                                           java.util.function.BooleanSupplier cancelChecker,
+                                           AtomicReference<Process> activeProcessRef) {
+        String python = findPython();
+        File script = findBsRoformerWorkerScript();
+        if (python == null || script == null) return false;
+
+        java.util.List<String> cmd = new java.util.ArrayList<>();
+        cmd.add(python);
+        cmd.add("-u");
+        cmd.add(script.getAbsolutePath());
+        cmd.add("--input");
+        cmd.add(inputFile.getAbsolutePath());
+        cmd.add("--output");
+        cmd.add(outputFile.getAbsolutePath());
+        cmd.add("--stem");
+        cmd.add("no_vocals");
+        cmd.add("--device");
+        cmd.add("auto");
+        cmd.add("--threads");
+        cmd.add(String.valueOf(threads > 0 ? threads : Runtime.getRuntime().availableProcessors()));
+        appendVoiceZonesArgs(cmd, voiceZones, voiceCutMode);
+
+        return executeSeparationWorkerProcess(cmd, outputFile, progressCallback, cancelChecker, activeProcessRef);
     }
 
     public String findFfmpeg() {

@@ -1,0 +1,79 @@
+{
+  "version": "1.0",
+  "updated_at": "2026-11-26T23:12:53Z",
+  "totals": {
+    "positive_rewards": 1,
+    "negative_rewards": 1,
+    "manual_corrections": 2
+  },
+  "component_scores": {
+    "stt": 92.2,
+    "traduction": 87.5,
+    "doublage": 90.2,
+    "segmentation": 86.2,
+    "diarisation": 94.2,
+    "synchronisation": 89.2
+  },
+  "error_categories": {
+    "Mauvais mot détecté": 0,
+    "Phrase mal retranscrite": 0,
+    "Mauvaise traduction": 1,
+    "Traduction trop longue": 0,
+    "Traduction trop courte": 0,
+    "Mauvaise adaptation au doublage": 0,
+    "Mauvaise segmentation": 0,
+    "Mauvais timestamp": 0,
+    "Mauvais personnage": 0,
+    "Réplique manquante": 0,
+    "Réplique inventée": 0,
+    "Ponctuation incorrecte": 0,
+    "Autre erreur": 0
+  },
+  "learned_replacements": [
+    {
+      "original": "gros homme",
+      "replacement": "grand méchant",
+      "context": "en->fr",
+      "count": 5,
+      "confidence": 0.98
+    },
+    {
+      "original": "la tueur",
+      "replacement": "le tueur",
+      "context": "gender",
+      "count": 3,
+      "confidence": 0.95
+    },
+    {
+      "original": "Le prochain gros homme",
+      "replacement": "Le prochain grand méchant",
+      "context": "user_edit",
+      "count": 1,
+      "confidence": 0.85
+    },
+    {
+      "original": "Le prochain gros méchant",
+      "replacement": "Le souverain suprême",
+      "context": "doublage",
+      "count": 1,
+      "confidence": 0.85
+    }
+  ],
+  "reference_examples": [
+    {
+      "source_en": "The next big bad.",
+      "original_fr": "Le prochain gros homme",
+      "target_fr": "Le prochain grand méchant",
+      "context": "synchro",
+      "timestamp": "2026-11-26T23:03:49Z"
+    },
+    {
+      "source_en": "The next big evil",
+      "original_fr": "Le prochain gros méchant",
+      "target_fr": "Le souverain suprême",
+      "context": "doublage",
+      "timestamp": "2026-11-26T23:12:53Z"
+    }
+  ],
+  "feedback_history": []
+}
