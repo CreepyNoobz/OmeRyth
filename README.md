@@ -1,12 +1,17 @@
 # OmeRyth
 
-## 🚀 Version 1.4.0 — Atelier d'Export Avancé (Étiquettes Rôles 10%-200% & Translucidité, Filigrane Interactif, Miroir Vidéo), Transcription IA & Édition Rythmo
+## 🚀 Version 1.5.0 (Branche `transcription`) — Transcription Verbatim (Whisper Direct + Gladia + Wav2Vec2 CTC), Traduction EN → FR, Diarisation Biométrique & Séparation Vocale Multi-Moteurs
 
 OmeRyth est un logiciel professionnel de création et de synchronisation de **bandes rythmo pour le doublage, la post-synchronisation et le karaoké**.
 
-La version 1.4.0 enrichit l'atelier d'export vidéo, perfectionne le rendu de la bande rythmo et la précision de la transcription IA, tout en conservant une empreinte disque ultra-légère (~540 Mo) :
+Les dernières évolutions améliorent en profondeur la précision de la transcription IA (bégaiements, répétitions et blancs acoustiques de `0.2s`), ajoutent la traduction hors-ligne anglais → français, stabilisent la détection des personnages et enrichissent la séparation vocale, tout en conservant une empreinte disque ultra-légère (~540 Mo) :
 
 ### ✨ Nouveautés majeures :
+- 🎙️ **Transcription Verbatim Haute Précision (Whisper Direct + Gladia `Solaria-1` + Wav2Vec2 CTC)** : Décodage Whisper Local (`medium`) en mode séquentiel direct avec récupération des bégaiements et répétitions naturelles (2× à 4×) via alignement CTC **Wav2Vec2** (`facebook/wav2vec2-base-10k-voxpopuli-ft-fr`), au niveau de précision de Gladia, tout en filtrant les boucles dégénérées.
+- ⏱️ **Blancs Acoustiques Finement Calés (`0.2s`)** : Analyse inter-mots des silences réels (`analyze_interword_acoustic_blanks`), gestion des clitiques français et préservation des pauses rythmiques `|   |` dès `0.2s`.
+- 🗣️ **Diarisation Biométrique Stabilisée** : Détection du nombre de personnages fiabilisée pour Whisper Local et Gladia (suppression du Z-score CMVN destructeur, correction du calcul de pitch et consolidation des voix identiques en mode auto).
+- 🌍 **Traduction Anglais → Français Hors-Ligne & Adaptation Doublage (BETA)** : Traduction automatique locale (MarianMT) intégrée au flux de transcription pour préparer des bandes rythmo à partir de sources anglophones.
+- 🎛️ **Séparation Vocale Multi-Moteurs & Apprentissage** : Prise en charge de **BS-RoFormer** et **Meta SAM-Audio** aux côtés de **Demucs**, ainsi qu'un système d'apprentissage par récompense (`RewardStore`) pour affiner le moteur.
 - 🏷️ **Taille des Étiquettes de Rôles à l'Export (10 % à 200 %) & Translucidité Intelligente** : Ajout d'un curseur (slider de `10 %` à `200 %`) dans les deux onglets d'export (*Bandeau Seul* et *Montage Vidéo + Bande*) pour ajuster dynamiquement la taille des badges de personnages, avec passage automatique en mode **translucide** (`45 %` d'opacité) lorsqu'une étiquette de rôle surpasse ou empiète sur une phrase afin de préserver la lisibilité intégrale du texte.
 - 🖼️ **Filigrane / Texte Superposé Interactif (Watermark) & Effet Miroir Vidéo** : Manipulation directe à la souris sur le canevas de montage (déplacement, redimensionnement par poignées, rotation libre ou crantée) et option d'inversion horizontale de la vidéo (*Miroir H* anti-copyright).
 - 🔇 **Exclusion Vocale Ciblée par Rôle ou Recherche de Mots** : Filtrage et pose automatique de balises de coupure ou conservation de voix par comédien/personnage ou par mots-clés sur la timeline d'export.
@@ -16,7 +21,6 @@ La version 1.4.0 enrichit l'atelier d'export vidéo, perfectionne le rendu de la
 - 🛡️ **Gestion Non-Destructive des Rôles & Répliques** : La suppression d'un rôle ou de la première réplique d'un personnage isole strictement le texte concerné sans plus jamais effacer le reste de la bande.
 - 💾 **Gestionnaire de Préréglages d'Export Complet (Presets)** : Sauvegarde personnalisée, renommage (`✏️ Renommer...`), suppression (`🗑️ Supprimer`) et chargement instantané de presets pour le mode **Bandeau Seul** et le mode **Montage Vidéo + Bande** avec persistance automatique (`montage_presets.properties`).
 - 📐 **Atelier d'Export Plein Écran & Déroulement Fluide** : Fenêtre redimensionnée (`1180×840`) avec ascenseur vertical fluide (`JScrollPane`) affichant l'intégralité des réglages sans aucune coupure. Retrait de la barre superflue "Formats Directs".
-- 🎯 **Transcription IA Whisper Sans Décalage & Reconnexion Française** : Élimination des hallucinations et fuites temporelles, alignement phonétique précis au mot et reconnexion automatique des apostrophes (`d'accord`, `aujourd'hui`, `l'arraché`, `c'est`).
 - 🔤 **Rendu Typographique Sans Troncature** : Prise en charge des polices personnalisées et fantaisie sans coupure des lettres aux extrémités grâce au calcul exact des métriques de glyphes (`scaleX`).
 - ⌨️ **Touches & Contrôles Améliorés** : Insertion instantanée du séparateur via le pavé numérique (**Numpad 4**), pause automatique de lecture lors de la navigation aux flèches (**← / →**) comme à la molette, et sensibilité naturelle lors du déplacement des séparateurs.
 - 🎨 **Personnalisation Directe & Unifiée** : Toutes les options de couleurs, d'images de fond et de polices sont directement accessibles sous **Options > Personnalisation...** sans menu déroulant masqué.
@@ -24,6 +28,28 @@ La version 1.4.0 enrichit l'atelier d'export vidéo, perfectionne le rendu de la
 ---
 
 ## 📋 Journal des Mises à Jour (Update Log)
+
+> 📜 Pour l'historique complet commit par commit avec chaque date, consultez [CHANGELOG.md](CHANGELOG.md).
+
+### 2026-11-27 — Transcription Verbatim (Whisper Direct + Gladia + Wav2Vec2 CTC), Blancs `0.2s`, Diarisation Biométrique & BS-RoFormer
+
+#### 🎙️ Transcription IA & Alignement Rythmo
+- **Whisper Local Direct + Récupération CTC des bégaiements** : Passage au décodage séquentiel direct (`--decoding full`, `patience=1.0`, `temperature=[0.0, 0.2]`, `hallucination_silence_threshold=2.0`) combiné à `recover_stutters_from_ctc_emissions` (Wav2Vec2 CTC) pour conserver les bégaiements et répétitions naturelles (2× à 4×) sur Whisper Local comme sur Gladia `Solaria-1`.
+- **Détection des blancs acoustiques (`0.2s`)** : Mesure précise des silences inter-mots (`analyze_interword_acoustic_blanks`), traitement des clitiques et préservation des paires de séparateurs `|   |` dans `compute_rhythmic_separators` et `_snap_pause_pair`.
+- **Diarisation biométrique corrigée** : Suppression du Z-score CMVN global destructeur dans `diarize_clean_phrases`, correction du pitch (`extract_local_pitch`) et consolidation des voix identiques (`consolidate_same_voice_speakers`) pour éviter la création de faux personnages. Note d'architecture ajoutée pour la future diarisation neuronale (`docs/idee_diarisation_neuronale.md`).
+
+#### 🎛️ Séparation Vocale, Apprentissage & Vérification
+- **Nouveaux moteurs de séparation vocale** : Ajout de **BS-RoFormer** (`bs_roformer_worker.py`) et **Meta SAM-Audio** (`sam_audio_worker.py`) en complément de Demucs.
+- **Apprentissage par récompense** : Intégration de `RewardStore` / `RewardSignal`.
+- **Qualité** : 34/34 tests unitaires Python et 115/115 `SmokeTests` Java validés.
+
+---
+
+### 2026-11-05 — Traduction Anglais → Français Hors-Ligne & QoL (BETA)
+- **Traduction EN → FR hors-ligne** : Ajout de la traduction locale (MarianMT) et de l'adaptation doublage dans le pipeline de transcription.
+- **Améliorations & correctifs** : Nouvelles options QoL et stabilisation générale de l'interface et de la transcription.
+
+---
 
 ### 2026-11-01 — Version 1.4.0 : Slider d'Étiquettes de Rôles (10%-200%), Translucidité Anti-Chevauchement, Filigrane Interactif & Stabilisation Globale
 
